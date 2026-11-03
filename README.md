@@ -84,7 +84,7 @@ npm run build
 npm start          # http://127.0.0.1:8787
 ```
 
-The monitor opens from the last saved snapshot (`gui/.cache/dashboard.json`) and does not hit the network until **Fetch live** is pressed. History and System call `ipo history --json` and `ipo doctor --json`; when the CLI is unavailable they show its error. Set `IPO_BIN` if `ipo` is not on `PATH`, and `IPO_RADAR_ROOT` if the repository is elsewhere.
+The monitor opens from the last saved snapshot (`gui/.cache/dashboard.json`) and does not hit the network until **Fetch live** is pressed. History and System call `ipo history --json` and `ipo doctor --json`; when the CLI is unavailable they show its error. The server looks for `ipo` in `~/.local/bin` and on `PATH`; set `IPO_BIN` to override that, and `IPO_RADAR_ROOT` if the repository is elsewhere.
 
 ## Data sources
 

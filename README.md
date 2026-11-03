@@ -64,6 +64,28 @@ Data, model and reports (these write files):
 
 `ipo train --where kaggle` uploads the history table as a private Kaggle dataset and runs the search on a Kaggle kernel. Use it only if you accept that upload.
 
+## Web interface
+
+A local React dashboard lives in `gui/`. A small Express server calls the same `ipo` CLI for live data, history and diagnostics, so install the Python package first.
+
+Requires Node.js 22.12 or newer.
+
+```
+cd gui
+npm install
+npm run dev        # http://127.0.0.1:5173, API on 127.0.0.1:8787
+```
+
+For one local server serving the built assets:
+
+```
+cd gui
+npm run build
+npm start          # http://127.0.0.1:8787
+```
+
+The monitor opens from the last saved snapshot (`gui/.cache/dashboard.json`) and does not hit the network until **Fetch live** is pressed. History and System call `ipo history --json` and `ipo doctor --json`; when the CLI is unavailable they show its error. Set `IPO_BIN` if `ipo` is not on `PATH`, and `IPO_RADAR_ROOT` if the repository is elsewhere.
+
 ## Data sources
 
 | Source | Used for | Licence | Notes |

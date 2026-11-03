@@ -4,6 +4,9 @@
 
 - Licences: MIT for the software, CC BY-NC-SA 4.0 for the data and trained model, and
   third-party material keeps its own terms. Scope in NOTICE.md.
+- Web interface (`gui/`): a local React dashboard over the existing `ipo` commands, with
+  monitor, history and system views. The monitor opens from the saved snapshot and only
+  refreshes live when asked.
 
 ## 0.1.0 - 2026-10-18
 

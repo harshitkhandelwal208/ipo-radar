@@ -92,7 +92,7 @@ export interface Ipo {
   issue: Issue;
   subs: Sub[];
   gmp: Gmp;
-  model: Model;
+  model: Model | null;
   flags: Flag[];
   warnings: string[];
   sources: string[];

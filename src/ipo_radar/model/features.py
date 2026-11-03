@@ -173,7 +173,7 @@ def _all_features(rows: pd.DataFrame, vocab: Vocab) -> pd.DataFrame:
         out[col] = _num(r[col])
     listing = pd.to_datetime(r["listing_date"], errors="coerce")
     out["listing_month"] = listing.dt.month.astype("float64")
-    out["listing_weekday"] = listing.dt.weekday.astype("float64")
+    out["listing_weekday"] = listing.dt.day_of_week.astype("float64")
     close = pd.to_datetime(r["close_date"], errors="coerce")
     out["days_close_to_listing"] = (listing - close).dt.days.astype("float64")
     for suffix in ("", "_d1", "_d2"):

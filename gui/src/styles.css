@@ -466,6 +466,16 @@ sup {
   color: var(--signal);
 }
 
+.history-swipe {
+  display: none;
+  margin: 0;
+  padding: 6px 0 8px;
+  color: var(--signal);
+  font: 500 8px/1.4 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
 /* ---------- tables ---------- */
 
 .table-wrap {
@@ -1664,7 +1674,8 @@ sup {
     gap: 4px;
   }
 
-  .swipe-hint {
+  .swipe-hint,
+  .history-swipe {
     display: block;
   }
 

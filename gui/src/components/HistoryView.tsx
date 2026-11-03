@@ -140,6 +140,8 @@ export function HistoryView() {
         <ErrorNote title="History unavailable" message={error} hint="Run `ipo doctor` to check the history table." />
       ) : null}
 
+      <p className="history-swipe">Swipe the table for sub, GMP and gains →</p>
+
       <div className="table-wrap history-table-wrap">
         <table className="ipo-table history-table">
           <thead>

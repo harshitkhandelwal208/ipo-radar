@@ -184,3 +184,33 @@ def test_exact_zero_subscription_multiples_are_blanked_including_day_columns():
     assert report.blanked["sub_total exactly 0 (placeholder)"] >= 1
     assert report.blanked["sub_qib_d1 exactly 0 (placeholder)"] >= 1
     assert report.blanked["sub_retail exactly 0 (placeholder)"] >= 1
+
+
+def test_verified_flat_open_is_retained_while_unverified_and_disputed_stay_blank():
+    frames = _frames()
+    india = frames["india"].copy()
+    india["_open_label_status"] = "valid_nonzero"
+    verified_id = str(india.loc[0, "ipo_id"])
+    placeholder_id = str(india.loc[1, "ipo_id"])
+    disputed_id = str(india.loc[2, "ipo_id"])
+    bad_denom_id = str(india.loc[3, "ipo_id"])
+
+    india.loc[0, "list_open_gain_pct"] = 0.0
+    india.loc[0, "_open_label_status"] = "verified_flat"
+    india.loc[1, "list_open_gain_pct"] = 0.0
+    india.loc[1, "_open_label_status"] = "placeholder_zero"
+    india.loc[2, "list_open_gain_pct"] = 25.0
+    india.loc[2, "_open_label_status"] = "disputed"
+    india.loc[3, "issue_price"] = -10.0
+    india.loc[3, "list_open_gain_pct"] = 12.0
+    frames["india"] = india
+
+    df, report = B.build_frame(frames)
+    by_id = df.set_index("ipo_id")
+    assert by_id.loc[verified_id, "list_open_gain_pct"] == 0.0
+    assert np.isnan(by_id.loc[placeholder_id, "list_open_gain_pct"])
+    assert np.isnan(by_id.loc[disputed_id, "list_open_gain_pct"])
+    assert np.isnan(by_id.loc[bad_denom_id, "list_open_gain_pct"])
+    assert report.flagged["list_open_gain_pct verified flat (kept)"] == 1
+    assert report.label_audit["summary_before_after"]["after_open_verified_flat"] == 1
+    assert disputed_id in set(report.quarantine["ipo_id"])

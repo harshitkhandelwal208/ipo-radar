@@ -397,3 +397,15 @@ def test_download_failures_become_source_error(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "snapshot_download", boom)
     with pytest.raises(SourceError, match="download"):
         I.download(tmp_path)
+
+
+def test_label_audit_retains_verified_flat_and_quarantines_price_dispute(df):
+    assert _row(df, "IN_MAIN:433").list_open_gain_pct == 0.0
+    assert np.isnan(_row(df, "IN_MAIN:356").list_open_gain_pct)
+    res = I.build_india_with_audit(FIX, FIXK, as_of=AS_OF)
+    audit = res.audit.set_index("ipo_id")
+    assert audit.loc["IN_MAIN:433", "open_label_status"] == "verified_flat"
+    assert audit.loc["IN_MAIN:433", "selected_exchange"] == "NSE"
+    assert audit.loc["IN_SME:620", "selected_exchange"] == "BSE"
+    assert audit.loc["IN_MAIN:356", "open_label_status"] == "disputed"
+    assert "IN_MAIN:356" in set(res.quarantine["ipo_id"])

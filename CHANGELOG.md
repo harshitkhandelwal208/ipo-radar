@@ -12,6 +12,11 @@
   features/linear blending. Versioned live caches and GUI snapshot cache (`version 2`) invalidate
   unversioned legacy caches, and model bundle contract `v2` refuses legacy GMP bundles before
   inference while keeping `models/` and archived reports preserved for audit.
+- Audited training labels (`data/label_audit.py`, `docs/LABEL_AUDIT.md`): specified `NSE > BSE > MCX-SX`
+  exchange selection and source priority before cross-source price comparisons, retained verified flat
+  opening returns (`0.0%`), separated placeholders/missing prices/invalid denominators/duplicates/disputed
+  conflicts into quarantine (`label_quarantine.parquet`), and added aggregate year/segment/reason counts
+  plus sensitivity reporting.
 
 ## 0.1.0 - 2026-10-18
 

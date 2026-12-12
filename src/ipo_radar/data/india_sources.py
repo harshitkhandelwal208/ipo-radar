@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ipo_radar.data.label_audit import select_primary_exchange
 from ipo_radar.errors import SourceError
 
 KAGGLE_SLUGS = {
@@ -30,7 +31,8 @@ KAGGLE_SLUGS = {
 }
 CANON = ["src", "name", "nkey", "sym", "market", "listing", "open_dt", "close_dt", "issue_price", "issue_cr",
          "lot", "exchange", "fresh_pct", "sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail",
-         "sub_employee", "sub_shareholder", "sub_total", "px_open", "px_high", "px_low", "px_close", "url"]
+         "sub_employee", "sub_shareholder", "sub_total", "px_open", "px_high", "px_low", "px_close",
+         "px_exchange", "url"]
 STOP_WORDS = {"ipo", "limited", "ltd", "the", "sme", "and", "co", "company", "india", "private", "pvt", "in", "of"}
 MAX_BAD_DATE_SHARE = 0.05   # more unparsed dates than this means the layout changed
 
@@ -118,6 +120,7 @@ def _need(df: pd.DataFrame, need: list[str], label: str) -> None:
 def _canon(n: int, src: str, url: str) -> pd.DataFrame:
     out = pd.DataFrame(index=range(n), columns=CANON, dtype="object")
     out["src"] = src
+    out["px_exchange"] = ""
     out["url"] = url
     return out
 
@@ -175,6 +178,7 @@ def load_rohan(root: Path) -> list[pd.DataFrame]:
     out["sub_total"] = num(base["Total (x)"])
     out["px_open"] = price(base["Open Price on Listing (Rs.)"])
     out["px_close"] = price(base["Close Price on Listing (Rs.)"])
+    out["px_exchange"] = out["exchange"].map(lambda e: select_primary_exchange(e)[0])
     rohan = out
 
     fin = read_csv(d / "finalipodata.csv", ["Name", "List Date", "Offer Price", "Lot size"], "rohan finalipodata")

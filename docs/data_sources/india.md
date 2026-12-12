@@ -72,18 +72,27 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 
 ## Resolving fields
 
-- Values from all records of an IPO are compared pairwise.
-  Subscriptions: 1% relative. Issue price, issue amount, listing prices and GMP: 0.5% relative.
+- **Exchange selection (Task 04):** For listing-day prices (`px_open`, `px_high`, `px_low`, `px_close`), primary
+  exchange priority is `NSE > BSE > MCX-SX`. When an IPO is dual-listed (`BSE,NSE`), explicit `NSE`-tagged quotes are
+  preferred and explicit `BSE`-only quotes are excluded before pairwise comparison (`BSE` is primary only for
+  BSE-exclusive issues). Unknown/disputed venues with conflicting quotes are quarantined.
+- Values from all compatible records of an IPO are compared pairwise.
+  Subscriptions: 1% relative. Issue price, issue amount and listing prices: 0.5% relative.
   Fresh-issue share: 0.5 percentage points. Dates, lot size, exchange and market: must be equal.
 - All pairs agree: the value of the highest-priority source is used (HF, rohan, rohan_main, aman, aman_sme,
   karan, warcoder, thabresh, balabaskar, rimarusama, nikhil).
-- Any pair disagrees: the cell is NaN and the disagreement is counted. Nothing is picked silently.
-- One source only: the value is kept and counted as single-source.
+- Any compatible pair disagrees (or unlabelled venue conflicts with primary exchange): the primary cell is `NaN`, the
+  conflict is counted and quarantined in `india_label_quarantine.parquet` (`label_quarantine.parquet`), and it stays out
+  of primary training (sensitivity checked separately in `docs/LABEL_AUDIT.md`).
+- One source only: the value is kept (unless an uncorroborated single-source `0.0%` opening return fails flat-listing
+  verification) and counted as single-source.
 - HF-only fields (price band, offer-for-sale share, day-wise subscriptions, PAT margin, loss flag) come from HF.
-- Targets: listing open, high, low and close gains are computed from the resolved listing prices and the
-  resolved issue price. A listing-day bar whose open or close lies outside its high-low range has its high and
-  low gains blanked. A gain below -100% is impossible and blanked. Gains outside -90% to +500% are kept and
-  counted (close: 58 cases).
+- Targets: listing open, high, low and close gains are reconstructed as `100 * (listing_px / final_offer_price - 1)`.
+  Verified flat listings (`listing_open == final_offer_price > 0` confirmed by multi-source agreement or primary-exchange
+  intraday OHLC movement) are retained as `0.0%`; unverified placeholder zeros, invalid denominators, missing prices,
+  duplicates, and unresolved conflicts are separated. A listing-day bar whose open or close lies outside its high-low
+  range has its high and low gains blanked. A gain below -100% is impossible and blanked. Gains outside -90% to +500%
+  are kept and counted. (See [../LABEL_AUDIT.md](../LABEL_AUDIT.md).)
 
 ### Disagreement counts (overlap = IPOs with two or more values for the field)
 

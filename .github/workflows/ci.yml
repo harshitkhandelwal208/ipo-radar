@@ -33,13 +33,11 @@ jobs:
           IPO_RADAR_CONFIG: ${{ runner.temp }}/ipo-radar-config
           HTTP_PROXY: http://127.0.0.1:9
           HTTPS_PROXY: http://127.0.0.1:9
-          http_proxy: http://127.0.0.1:9
-          https_proxy: http://127.0.0.1:9
           NO_PROXY: ""
-          no_proxy: ""
           PIP_NO_INDEX: "1"
         run: |
           mkdir -p "$IPO_RADAR_CONFIG"
+          export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy=""
           .venv/bin/python -m pytest -q
 
   gui-build:

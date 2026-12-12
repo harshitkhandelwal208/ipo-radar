@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import sys
 import types
 from datetime import date, timedelta
@@ -622,9 +623,10 @@ def test_views_fit_the_width_and_never_raise(env, columns):
 def test_help_lists_every_command(env):
     r = run(["--help"])
     assert r.exit_code == 0
+    text = re.sub(r"\x1b\[[0-9;]*m", "", r.output)
     for name in ("fetch", "live", "show", "history", "train", "eval", "research", "doctor", "alerts", "data"):
-        assert name in r.output
-    assert "--plain" in r.output
+        assert name in text
+    assert "--plain" in text
 
 
 def test_is_the_console_script_target(env):

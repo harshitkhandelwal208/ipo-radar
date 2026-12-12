@@ -1,8 +1,8 @@
 """Synthetic IPO table and index series for the model and build tests.
 
-The open gain depends strongly on log total subscription (a known signal the tests can assert), the close gain on
-the open gain, and GMP is a noisy copy of the open gain from 2020 on. Missingness follows the real table: QIB
-subscription only from 2017, GMP only from 2020, no open dates for US rows (so no index context there).
+The open gain depends strongly on log total subscription (a known signal the tests can assert) and the close gain
+follows the open gain. Missingness follows the real table: QIB subscription only from 2017, no open dates for US rows
+(so no index context there).
 """
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ def make_ipos(n_per_year: int = 100, years: range = range(2015, 2025), seed: int
             open_gain = float(np.clip(25.0 * np.log(sub_total) - 5.0 + rng.normal(0, 5.0), -90, None))
             close_gain = float(np.clip(0.8 * open_gain + rng.normal(0, 3.0), -90, None))
             has_cat = india and year >= 2017 and rng.random() < 0.8
-            gmp = float(open_gain + rng.normal(0, 5.0)) if india and year >= 2020 and rng.random() < 0.7 else np.nan
             low = float(rng.uniform(20, 500))
             high = low * 1.1
             lot = float(rng.choice([25, 50, 100, 150])) if india else np.nan
@@ -61,8 +60,6 @@ def make_ipos(n_per_year: int = 100, years: range = range(2015, 2025), seed: int
                 "sub_snii": np.nan, "sub_bnii": np.nan,
                 "sub_retail": sub_total * 0.7 if has_cat else np.nan,
                 "sub_employee": np.nan, "sub_shareholder": np.nan, "sub_total": sub_total if india else np.nan,
-                "gmp_open": np.nan, "gmp_last": gmp * high / 100 if not np.isnan(gmp) else np.nan,
-                "gmp_pct_open": np.nan, "gmp_pct_last": gmp,
                 "list_open_gain_pct": open_gain, "list_high_gain_pct": open_gain + 3,
                 "list_low_gain_pct": open_gain - 3, "list_close_gain_pct": close_gain,
                 "source": "synthetic", "source_url": "", "n_missing_core": 0,

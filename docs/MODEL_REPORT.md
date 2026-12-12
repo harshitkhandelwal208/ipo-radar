@@ -1,5 +1,8 @@
 # Model report: release evaluation
 
+> [!NOTE]
+> **Historical archive (0.1.0, pre-Task-03):** This report was generated on 2026-10-18 against legacy bundle `20261018-14663db9` before GMP retirement and `pre_listing` stage removal. It is preserved unmodified for audit; active pipelines refuse pre-v2 GMP bundles (`models/bundle.joblib`).
+
 Generated 2026-10-18 13:53 UTC. Bundle 20261018-14663db9, data hash 14663db9, seeds [7, 8, 9, 10, 11]. Design: `{"conformal": true, "monotone": true, "gmp_model": "blend", "routing": {"IN_MAIN": "IN_MAIN", "IN_SME": "india", "GLOBAL": "pooled"}}`. Shrink weights: `{"pre_open": 1.0, "day1": 1.0, "day2": 1.0, "close": 1.0, "pre_listing": 1.0}`. Parameters: `{}`.
 
 ## Data change: placeholder zeros blanked

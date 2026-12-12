@@ -23,7 +23,7 @@ def fast_bootstrap(monkeypatch):
 
 def make_frame(n: int = 600, seed: int = 3) -> pd.DataFrame:
     """Four markets. In every market the close gain is 8 * ln(total subscription) + noise (sd 5), so the planted
-    rank correlation is about 0.85. Indian rows carry subscription and index context; IN_MAIN and IN_SME carry GMP."""
+    rank correlation is about 0.85. Indian rows carry subscription and index context."""
     rng = np.random.default_rng(seed)
     blocks = []
     for market in ("IN_MAIN", "IN_SME", "US", "HK"):
@@ -52,7 +52,6 @@ def make_frame(n: int = 600, seed: int = 3) -> pd.DataFrame:
                 "idx_ret_20d": rng.normal(0, 3, n),
                 "idx_ret_5d": rng.normal(0, 2, n),
                 "vix_level": rng.uniform(10, 30, n),
-                "gmp_pct_last": opened + rng.normal(0, 10, n),
             })
         if market == "HK":
             d["sub_retail"] = total   # HK: public-offer multiple only
@@ -119,23 +118,23 @@ def test_exact_zeros_are_missing_codes_and_are_counted():
     frame = make_frame()
     rows = frame.index[frame["market"] == "IN_MAIN"][:3]
     frame.loc[rows, CLOSE] = 0.0
-    frame.loc[rows, "gmp_pct_last"] = 0.0
     frame.loc[rows, "sub_retail"] = 0.0
     df, meta = R._prepare(frame)
-    assert df.loc[rows, CLOSE].isna().all() and df.loc[rows, "gmp"].isna().all()
+    assert df.loc[rows, CLOSE].isna().all()
     assert df.loc[rows, "sub_retail"].isna().all()
     assert meta["zeroed"][CLOSE] == {"IN_MAIN": 3}
-    assert meta["zeroed"]["gmp_pct_last"] == {"IN_MAIN": 3}
+    assert meta["zeroed"]["sub_retail"] == {"IN_MAIN": 3}
 
 
-def test_report_has_ten_summary_bullets_with_strength_words(tmp_path):
+def test_report_has_eight_summary_bullets_with_strength_words(tmp_path):
     out = R.run(out=tmp_path / "RESEARCH.md", frame=make_frame())
     text = out.read_text(encoding="utf-8")
     bullets = R.read_summary(out)
-    assert len(bullets) == 10
+    assert len(bullets) == 8
     assert bullets[0].startswith("Listing day")
     assert "strong" in text and "not distinguishable from noise" in text
     assert "n<20" in text and "Schema columns missing" in text
+    assert "gmp" not in text.lower()
 
 
 def test_missing_whole_columns_do_not_crash(tmp_path):
@@ -143,8 +142,8 @@ def test_missing_whole_columns_do_not_crash(tmp_path):
     slim = frame[["ipo_id", "market", "company", "listing_date", OPEN, CLOSE, "source"]].copy()
     out = R.run(out=tmp_path / "slim.md", frame=slim)
     text = out.read_text(encoding="utf-8")
-    assert "gmp_pct_last" in text and "sub_qib" in text
-    assert len(R.read_summary(out)) == 10
+    assert "vix_level" in text and "sub_qib" in text
+    assert len(R.read_summary(out)) == 8
 
 
 def test_missing_listing_dates_and_market_do_not_crash(tmp_path):

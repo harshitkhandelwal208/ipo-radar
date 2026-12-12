@@ -135,7 +135,7 @@ def evaluate(
     plain: PlainOption = False,
     quick: bool = typer.Option(False, "--quick", help="Fewer trees and one seed: a fast pass, same report."),
 ) -> None:
-    """Walk-forward evaluation against the GMP and training-median baselines. Writes docs/MODEL_REPORT.md."""
+    """Walk-forward evaluation against the training-median baseline. Writes docs/MODEL_REPORT.md."""
     ui = ui_from(ctx, plain)
     run_eval = _function_or_exit(ui, "ipo_radar.model.evaluate", "evaluate", "model evaluation")
     df = _history_frame(ui)

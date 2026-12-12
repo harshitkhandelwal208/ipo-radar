@@ -29,9 +29,9 @@ def _stage_rows(df: pd.DataFrame, stage: str) -> pd.DataFrame:
 
 # ---- leakage ----------------------------------------------------------------------------------------
 @pytest.mark.parametrize("stage, later_cols", [
-    ("pre_open", ["sub_qib", "sub_total", "gmp_pct_last", "idx_ret_issue_window", "sub_qib_d1"]),
-    ("day1", ["sub_qib", "sub_total", "gmp_pct_last", "idx_ret_issue_window", "sub_qib_d2"]),
-    ("close", ["gmp_pct_last", "gmp_last"]),
+    ("pre_open", ["sub_qib", "sub_total", "idx_ret_issue_window", "sub_qib_d1"]),
+    ("day1", ["sub_qib", "sub_total", "idx_ret_issue_window", "sub_qib_d2"]),
+    ("day2", ["sub_qib", "sub_total", "idx_ret_issue_window", "sub_qib_d3", "issue_price"]),
 ])
 def test_changing_a_later_stage_column_does_not_change_earlier_features(ipos, vocab, stage, later_cols):
     changed = ipos.copy()
@@ -55,28 +55,28 @@ def test_future_target_never_enters_the_features(ipos, vocab):
 def test_stage_columns_are_blank_in_every_earlier_stage(ipos):
     expanded = F.asof_expand(ipos)
     pre = expanded[expanded["as_of"] == "pre_open"]
-    assert pre["gmp_pct_last"].isna().all()
     assert pre["sub_qib"].isna().all()
     close = expanded[expanded["as_of"] == "close"]
-    assert close["gmp_pct_last"].isna().all()
     assert close["sub_total"].notna().any()
     assert set(expanded["as_of"].astype(str)) == set(F.STAGES)
+    assert "pre_listing" not in F.STAGES
     assert len(expanded) == len(ipos) * len(F.STAGES)
 
 
 def test_no_calendar_year_or_time_trend_feature():
-    names = F.stage_features("pre_listing")
+    names = F.stage_features("close")
     assert not any(n in names for n in ("year", "listing_year", "open_year"))
     assert "listing_month" in names and "days_close_to_listing" in names
 
 
 # ---- structure --------------------------------------------------------------------------------------
-def test_stage_features_are_cumulative_and_gmp_only_at_pre_listing():
+def test_stage_features_are_cumulative_and_gmp_free():
     assert {"market", "exchange", "sector"} <= set(F.stage_features("pre_open"))
     assert set(F.stage_features("pre_open")) < set(F.stage_features("day1")) < set(F.stage_features("day2"))
-    assert set(F.stage_features("day2")) < set(F.stage_features("close")) < set(F.stage_features("pre_listing"))
-    assert "gmp_pct_last" not in F.stage_features("close")
-    assert "gmp_pct_last" in F.stage_features("pre_listing")
+    assert set(F.stage_features("day2")) < set(F.stage_features("close"))
+    assert "pre_listing" not in F.STAGES
+    assert "gmp" not in F.GROUPS
+    assert not any("gmp" in name for stage in F.STAGES for name in F.stage_features(stage))
     assert "log_sub_qib_d2" not in F.stage_features("day1")
 
 
@@ -89,6 +89,8 @@ def test_every_feature_has_an_importance_group():
 def test_unknown_stage_is_rejected():
     with pytest.raises(ValueError, match="unknown stage"):
         F.stage_features("after_listing")
+    with pytest.raises(ValueError, match="unknown stage"):
+        F.stage_features("pre_listing")
 
 
 # ---- transform ---------------------------------------------------------------------------------------
@@ -119,15 +121,6 @@ def test_sector_levels_keep_top_n_and_map_the_rest_to_other(ipos):
     assert X["sector"].iloc[2] == vocab.sectors[0]
 
 
-def test_missing_gmp_is_flagged_zero_but_the_percent_stays_nan(ipos, vocab):
-    rows = _stage_rows(ipos, "pre_listing")
-    X = F.design(rows, "pre_listing", vocab)
-    no_gmp = rows["gmp_pct_last"].isna()
-    assert (X.loc[no_gmp, "has_gmp"] == 0).all()
-    assert X.loc[no_gmp, "gmp_pct_last"].isna().all()
-    assert (X.loc[~no_gmp, "has_gmp"] == 1).all()
-
-
 def test_ratios_do_not_divide_by_zero(ipos, vocab):
     rows = _stage_rows(ipos, "close").head(5).copy()
     rows["sub_qib"] = 0.0
@@ -153,14 +146,6 @@ def test_live_row_has_exactly_the_training_feature_columns(ipos, vocab, stage):
         assert list(live[col].cat.categories) == list(trained[col].cat.categories)
 
 
-def test_live_gmp_percent_falls_back_to_inr_over_price_and_is_not_invented():
-    with_pct = _live(gmp={"gmp_pct": Sourced(12.5, "a"), "gmp": Sourced(40.0, "a")})
-    assert F.live_gmp_pct(with_pct) == 12.5
-    inr_only = _live(gmp={"gmp": Sourced(10.0, "a")})
-    assert F.live_gmp_pct(inr_only) == pytest.approx(10.0)   # 10 INR over the top of the 100 band
-    assert F.live_gmp_pct(_live()) is None
-
-
 def test_live_sub_by_day_and_totals_map_to_the_right_columns():
     live = _live(sub={"sub_total": Sourced(12.0, "nse", datetime(2026, 10, 21)),
                       "sub_qib": Sourced(None, "nse")},
@@ -181,8 +166,7 @@ def test_live_fields_the_feed_does_not_carry_are_missing_not_guessed():
 
 
 def test_model_package_never_imports_live_or_alert_state():
-    """Training and serving read only the processed tables. The live cache, the sqlite GMP history and the scraped
-    feeds (investorgain asks not to be used for AI training) must stay out of the model package."""
+    """Training and serving read only the processed tables. Live state and live feeds stay out of the model."""
     from pathlib import Path
     root = Path(F.__file__).parent
     banned = ("ipo_radar.live", "ipo_radar.alerts", "sqlite3", "LIVE_CACHE", "STATE_DB", "gmp_history")

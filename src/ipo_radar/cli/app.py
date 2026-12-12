@@ -11,7 +11,7 @@ from ipo_radar.cli.ui import Ui
 
 app = typer.Typer(
     name="ipo",
-    help="IPO radar: live subscription, GMP, model estimates and phone alerts. Estimates, not advice.",
+    help="IPO radar: live subscription, model estimates and phone alerts. Estimates, not advice.",
     no_args_is_help=True,
     add_completion=False,
 )

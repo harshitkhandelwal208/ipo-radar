@@ -1,8 +1,7 @@
 """Feature engineering shared by training, evaluation and serving. There is one design function, so the columns a
 live IPO gets are the columns the model was trained on by construction.
 
-Stages are cumulative: each stage sees what the earlier stages saw and nothing from later ones. The historical GMP
-is one final reading taken shortly before listing, so GMP features enter only at 'pre_listing'. Missing values stay
+Stages are cumulative: each stage sees what the earlier stages saw and nothing from later ones. Missing values stay
 NaN (LightGBM handles them); nothing is filled with 0. `log_` features are log1p of the raw value.
 """
 from __future__ import annotations
@@ -15,9 +14,9 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from ipo_radar.schema import (CONTEXT_COLS, GMP_COLS, ISSUE_COLS, MARKETS, SUB_COLS, SUB_DAY_COLS, LiveIPO)
+from ipo_radar.schema import (CONTEXT_COLS, ISSUE_COLS, MARKETS, SUB_COLS, SUB_DAY_COLS, LiveIPO)
 
-STAGES = ("pre_open", "day1", "day2", "close", "pre_listing")
+STAGES = ("pre_open", "day1", "day2", "close")
 TARGET_OPEN = "list_open_gain_pct"
 TARGET_CLOSE = "list_close_gain_pct"
 SECTOR_TOP_N = 25
@@ -31,7 +30,6 @@ STAGE_RAW: dict[str, tuple[str, ...]] = {
     "day1": tuple(f"{c}_d1" for c in ("sub_qib", "sub_nii", "sub_retail", "sub_total")),
     "day2": tuple(f"{c}_d2" for c in ("sub_qib", "sub_nii", "sub_retail", "sub_total")),
     "close": tuple(SUB_COLS) + ("idx_ret_issue_window",) + tuple(c for c in SUB_DAY_COLS if c.endswith("_d3")),
-    "pre_listing": tuple(GMP_COLS),
 }
 
 # Features each stage adds (cumulative in stage_features). Categoricals are listed in pre_open.
@@ -48,7 +46,6 @@ _NEW_FEATURES: dict[str, tuple[str, ...]] = {
     "close": ("log_sub_qib", "log_sub_nii", "log_sub_snii", "log_sub_bnii", "log_sub_retail",
               "log_sub_employee", "log_sub_shareholder", "log_sub_total", "ratio_retail_qib", "ratio_nii_qib",
               "has_category_sub", "idx_ret_issue_window"),
-    "pre_listing": ("gmp_pct_last", "has_gmp"),
 }
 
 # Groups for importance reporting. Every feature must belong to exactly one group (tested).
@@ -59,7 +56,6 @@ GROUPS: dict[str, tuple[str, ...]] = {
                    "pat_margin_pct", "is_loss_making"),
     "subscription": tuple(f for f in [*_NEW_FEATURES["day1"], *_NEW_FEATURES["day2"], *_NEW_FEATURES["close"]]
                           if f not in ("idx_ret_issue_window",)),
-    "gmp": ("gmp_pct_last", "has_gmp"),
     "market_context": (*PRE_OPEN_CONTEXT, "idx_ret_issue_window"),
     "calendar": ("listing_month", "listing_weekday", "days_close_to_listing"),
     "identity": CATEGORICAL,
@@ -71,7 +67,6 @@ CORE_NEW: dict[str, tuple[str, ...]] = {
     "day1": ("log_sub_total_d1", "log_sub_qib_d1"),
     "day2": ("log_sub_total_d2", "log_sub_qib_d2"),
     "close": ("log_sub_total", "log_sub_qib", "log_sub_retail"),
-    "pre_listing": ("gmp_pct_last",),
 }
 CORE_LABELS = {
     "log_price_ref": "price band or issue price", "log_issue_size_m": "issue size",
@@ -79,7 +74,7 @@ CORE_LABELS = {
     "log_sub_total_d1": "day-1 total subscription", "log_sub_qib_d1": "day-1 QIB subscription",
     "log_sub_total_d2": "day-2 total subscription", "log_sub_qib_d2": "day-2 QIB subscription",
     "log_sub_total": "total subscription", "log_sub_qib": "QIB subscription",
-    "log_sub_retail": "retail subscription", "gmp_pct_last": "GMP",
+    "log_sub_retail": "retail subscription",
 }
 RANGE_PREFIXES = ("log_sub_", "log_issue_size_m")   # features checked against the training 1st-99th percentile
 
@@ -168,8 +163,7 @@ def _all_features(rows: pd.DataFrame, vocab: Vocab) -> pd.DataFrame:
     out["log_mcap_issue_usd_m"] = _log(r["mcap_issue_usd_m"])
     for col in ("lot_size", "fresh_issue_pct", "ofs_pct", "pe_issue", "roe", "roce", "debt_equity",
                 "revenue_growth_pct", "pat_margin_pct", "is_loss_making", "anchor_pct", "n_underwriters",
-                "idx_ret_5d", "idx_ret_20d", "idx_vol_20d", "vix_level", "idx_ret_issue_window",
-                "gmp_pct_last"):
+                "idx_ret_5d", "idx_ret_20d", "idx_vol_20d", "vix_level", "idx_ret_issue_window"):
         out[col] = _num(r[col])
     listing = pd.to_datetime(r["listing_date"], errors="coerce")
     out["listing_month"] = listing.dt.month.astype("float64")
@@ -185,7 +179,6 @@ def _all_features(rows: pd.DataFrame, vocab: Vocab) -> pd.DataFrame:
         out[f"ratio_retail_qib{suffix}"] = _ratio(r[f"sub_retail{suffix}"], r[f"sub_qib{suffix}"])
         out[f"ratio_nii_qib{suffix}"] = _ratio(r[f"sub_nii{suffix}"], r[f"sub_qib{suffix}"])
     out["has_category_sub"] = r[["sub_qib", "sub_nii", "sub_retail"]].notna().any(axis=1).astype(float)
-    out["has_gmp"] = _num(r["gmp_pct_last"]).notna().astype(float)
     sector = r["sector"]
     top = set(vocab.sectors)
     out_sector = [None if pd.isna(x) else (str(x) if str(x) in top else OTHER) for x in sector]
@@ -228,18 +221,6 @@ def make_xy(df: pd.DataFrame, target: str, vocab: Vocab | None = None) -> tuple[
     return design(rows, stages[0], vocab), rows[target].astype(float)
 
 
-def live_gmp_pct(live: LiveIPO) -> float | None:
-    """GMP as % of the issue price: the reading's own percent, else INR over the issue price (or top of band)."""
-    pct = live.gmp.get("gmp_pct")
-    if pct is not None and _finite(pct.value):
-        return float(pct.value)
-    inr = live.gmp.get("gmp")
-    price = live.issue_price or live.price_high
-    if inr is not None and _finite(inr.value) and price:
-        return float(inr.value) / float(price) * 100.0
-    return None
-
-
 def _finite(value: object) -> bool:
     return value is not None and isinstance(value, (int, float)) and math.isfinite(float(value))
 
@@ -255,7 +236,7 @@ def _day(value: date | None) -> pd.Timestamp:
 def live_raw_row(live: LiveIPO, context: Mapping[str, float] | None = None) -> dict:
     """Schema-shaped raw values for one live IPO. Fields the live feed does not carry are missing, not guessed."""
     ctx = dict(context) if context else {}
-    row: dict = {c: math.nan for c in (*ISSUE_COLS, *SUB_COLS, *SUB_DAY_COLS, *GMP_COLS, *CONTEXT_COLS)}
+    row: dict = {c: math.nan for c in (*ISSUE_COLS, *SUB_COLS, *SUB_DAY_COLS, *CONTEXT_COLS)}
     row.update({
         "ipo_id": live.ipo_id, "market": live.market, "exchange": None, "sector": None,
         "open_date": _day(live.open_date), "close_date": _day(live.close_date),
@@ -264,7 +245,6 @@ def live_raw_row(live: LiveIPO, context: Mapping[str, float] | None = None) -> d
         "lot_size": _opt(live.lot_size), "issue_size_m": _opt(live.issue_size_m),
         "fresh_issue_pct": _opt(live.fresh_issue_pct),
         "ofs_pct": _opt(100 - live.fresh_issue_pct) if _finite(live.fresh_issue_pct) else math.nan,
-        "gmp_pct_last": _opt(live_gmp_pct(live)),
     })
     for key in SUB_COLS:
         sourced = live.sub.get(key)

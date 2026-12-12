@@ -1,5 +1,8 @@
 # Research: what goes with listing-day gains and losses
 
+> [!NOTE]
+> **Historical archive (0.1.0, pre-Task-03):** This report was generated on the 2026-10-18 build before GMP retirement. Its archived GMP tables and summary results are preserved unmodified for audit; `ipo research` now runs without GMP columns or sections.
+
 Source: `data/processed/ipos.parquet`, 4933 IPOs (IN_MAIN 1029, IN_SME 1758, US 1721, HK 323, OTHER 102). The numbers were computed on the post-build table (`data/processed/COVERAGE.md`, built 2026-10-18). Table digest `14663db9`, seed 7. Written by `ipo research` (`src/ipo_radar/research.py`); a rerun on the same table gives the same file (checked: two runs compared byte for byte).
 
 ## Summary

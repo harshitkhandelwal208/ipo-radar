@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from datetime import date, datetime, timedelta
 
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_EXCHANGES = frozenset({"NSE", "BSE", "MCX-SX"})
+
+
+def normalize_exchange(text: str | None) -> str:
+    """'BSE, NSE' / 'NSE SME' -> 'BSE,NSE' / 'NSE'. Unknown -> ''."""
+    if not text:
+        return ""
+    tokens = {t.strip().upper().replace("SME", "").strip() for t in re.split(r"[,/]", text)}
+    return ",".join(sorted(t for t in tokens if t in _EXCHANGES))
 
 
 def parse_number(text: str | None) -> float | None:
@@ -29,17 +39,17 @@ def parse_price_band(text: str | None) -> tuple[float | None, float | None]:
     return min(nums[0], nums[1]), max(nums[0], nums[1])
 
 
-def issue_day_index(open_date: date, day: date) -> int | None:
-    """Business-day number of `day` in an issue that opened on `open_date` (1 = the opening day).
+def issue_day_index(open_date: date, day: date, *, holidays: Collection[date] = ()) -> int | None:
+    """Trading-day number of `day` in an issue that opened on `open_date` (1 = the opening day).
 
-    Issues run over trading days, so weekends are not counted. Exchange holidays are not known here, so a
-    holiday inside an issue shifts the later days by one. None before the opening day.
+    Weekends and explicit `holidays` are skipped. None before the opening day.
     """
     if day < open_date:
         return None
+    holiday_set = frozenset(holidays)
     count, current = 0, open_date
     while current <= day:
-        if current.weekday() < 5:
+        if current.weekday() < 5 and current not in holiday_set:
             count += 1
         current += timedelta(days=1)
     return count

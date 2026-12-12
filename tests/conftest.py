@@ -29,3 +29,24 @@ def live_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(_http, "MIN_INTERVAL_S", 0.0)
     _http._last_request.clear()
     yield
+
+
+@pytest.fixture
+def lifecycle_data():
+    from lifecycle_fixture import load_lifecycle
+
+    return load_lifecycle()
+
+
+@pytest.fixture
+def lifecycle_events():
+    from lifecycle_fixture import lifecycle_sequence
+
+    return lifecycle_sequence()
+
+
+@pytest.fixture
+def lifecycle_history_df():
+    from lifecycle_fixture import lifecycle_history_row
+
+    return lifecycle_history_row()

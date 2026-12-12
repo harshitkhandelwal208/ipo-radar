@@ -68,15 +68,21 @@ IST = timezone(timedelta(hours=5, minutes=30))  # NSE's own clock; its updateTim
 _UPDATED = re.compile(r"(\d{1,2}-[A-Za-z]{3}-\d{4})\s+(\d{1,2}:\d{2}:\d{2})")
 
 
-def _sampled_at(update: object, fallback: datetime) -> datetime:
-    """When NSE sampled the bids: its updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs'), else the fetch time."""
+def _parse_update_time(update: object) -> datetime | None:
+    """Parse NSE updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs') as IST, or None if absent/invalid."""
     m = _UPDATED.search(update) if isinstance(update, str) else None
     if m:
         try:
             return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
         except ValueError:
             pass
-    return fallback
+    return None
+
+
+def _sampled_at(update: object, fallback: datetime) -> datetime:
+    """When NSE sampled the bids: its updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs'), else the fetch time."""
+    parsed = _parse_update_time(update)
+    return parsed if parsed is not None else fallback
 
 
 def _times(raw: object, where: str) -> float | None:
@@ -97,7 +103,8 @@ def parse_bid_details(payload: object, symbol: str, fetched_at: datetime) -> dic
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise SourceError(f"nse: bid-details for {symbol} has no 'data' list (layout changed?)")
     update = payload.get("updateTime")
-    sampled = _sampled_at(update, fetched_at)
+    source_ts = _parse_update_time(update)
+    sampled = source_ts if source_ts is not None else fetched_at
     out: dict[str, Sourced] = {}
     for row in payload["data"]:
         if not isinstance(row, dict):
@@ -110,7 +117,9 @@ def parse_bid_details(payload: object, symbol: str, fetched_at: datetime) -> dic
             continue
         value = _times(row.get("noOfTime"), f"bid-details {symbol}/{category}")
         if value is not None:
-            out[key] = Sourced(value, SOURCE, sampled, note=f"{category}; {update}")
+            out[key] = Sourced(
+                value, SOURCE, sampled, note=f"{category}; {update}", source_timestamp=source_ts, unit="x"
+            )
     return out
 
 
@@ -137,12 +146,14 @@ def _issue_row(row: dict) -> LiveIPO:
     name = _name(row)
     series = str(row.get("series") or row.get("securityType") or "")  # past issues use securityType
     market = _series_market(series)
+    symbol = str(row.get("symbol") or "")
     # past issues carry the band in priceRange and a single price in issuePrice; current ones only issuePrice
     low, high = parse_price_band(row.get("priceRange") or row.get("issuePrice"))
     # past issues state the final price in issuePrice ('82'); a current band like 'Rs.665 to Rs.700' is not one
     final = _final_price(row.get("issuePrice")) if "priceRange" in row else None
     ipo = LiveIPO(
-        ipo_id=company_key(name), market=market, company=name, symbol=str(row.get("symbol") or ""), issue_price=final,
+        ipo_id=company_key(name), market=market, company=name, symbol=symbol, exchange="NSE",
+        exchange_id=symbol, issue_price=final,
         open_date=parse_date(row.get("issueStartDate") or row.get("ipoStartDate")),
         close_date=parse_date(row.get("issueEndDate") or row.get("ipoEndDate")),
         price_low=low, price_high=high, sources=[SOURCE],
@@ -233,7 +244,7 @@ def _fetch(client: httpx.Client, today: date) -> list[LiveIPO]:
         ipo = _issue_row(summary)
         total = _times(summary.get("noOfTime"), symbol)
         if total is not None:
-            ipo.sub["sub_total"] = Sourced(total, SOURCE, fetched_at)
+            ipo.sub["sub_total"] = Sourced(total, SOURCE, fetched_at, unit="x")
         out[symbol] = ipo
     for symbol in list(out):
         _fetch_bids(client, out[symbol], fetched_at)

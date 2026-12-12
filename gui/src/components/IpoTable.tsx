@@ -1,17 +1,15 @@
 import type { Ipo } from "../lib/api";
 import {
   dateShort,
-  gmpPct,
   marketLabel,
   modelValue,
   pct,
-  rupees,
   subTotal,
   times,
 } from "../lib/format";
 import { EmptyState, LoadingLine, StatusMark } from "./ui";
 
-export type SortKey = "status" | "company" | "close" | "sub" | "gmp" | "p50";
+export type SortKey = "status" | "company" | "close" | "sub" | "p50";
 export type SortState = { key: SortKey; dir: 1 | -1 };
 
 function SortHeader({
@@ -69,9 +67,6 @@ export function IpoTable({
             <SortHeader column="sub" sort={sort} onSort={onSort} align="right">
               Sub
             </SortHeader>
-            <SortHeader column="gmp" sort={sort} onSort={onSort} align="right">
-              GMP
-            </SortHeader>
             <SortHeader column="p50" sort={sort} onSort={onSort} align="right">
               P50
             </SortHeader>
@@ -81,7 +76,7 @@ export function IpoTable({
         <tbody>
           {loading && !rows.length ? (
             <tr>
-              <td colSpan={6} className="table-state">
+              <td colSpan={5} className="table-state">
                 <LoadingLine label="Reading live feed" />
               </td>
             </tr>
@@ -89,7 +84,7 @@ export function IpoTable({
 
           {!loading && !rows.length ? (
             <tr>
-              <td colSpan={6} className="table-state">
+              <td colSpan={5} className="table-state">
                 <EmptyState>No issues match this filter.</EmptyState>
               </td>
             </tr>
@@ -97,8 +92,6 @@ export function IpoTable({
 
           {rows.map((ipo) => {
             const total = subTotal(ipo);
-            const premium = ipo.gmp?.median ?? null;
-            const premiumPct = gmpPct(ipo.gmp, ipo.issue);
             const estimate = modelValue(ipo.model);
             const flagCount = (ipo.flags?.length ?? 0) + (ipo.warnings?.length ?? 0);
             const selected = selectedId === ipo.ipo_id;
@@ -134,14 +127,6 @@ export function IpoTable({
                 <td className="num">
                   <span className="num-main">{times(total)}</span>
                   <span className="meta-line">total</span>
-                </td>
-                <td className="num">
-                  <span className={`num-main ${premium === null ? "muted" : premium > 0 ? "pos" : premium < 0 ? "neg" : ""}`}>
-                    {premium === null ? "—" : rupees(premium, true)}
-                  </span>
-                  <span className={`meta-line ${premiumPct !== null && premiumPct > 0 ? "pos" : ""}`}>
-                    {premiumPct === null ? "no reading" : pct(premiumPct)}
-                  </span>
                 </td>
                 <td className="num">
                   <span className={`num-main ${estimate === null ? "muted" : estimate > 0 ? "pos" : estimate < 0 ? "neg" : ""}`}>

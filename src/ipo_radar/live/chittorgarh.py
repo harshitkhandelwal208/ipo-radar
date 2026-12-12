@@ -26,7 +26,7 @@ from selectolax.lexbor import LexborHTMLParser
 
 from ipo_radar.errors import SourceError
 from ipo_radar.live import _http
-from ipo_radar.live._util import issue_day_index, parse_date, parse_number, parse_price_band
+from ipo_radar.live._util import issue_day_index, normalize_exchange, parse_date, parse_number, parse_price_band
 from ipo_radar.live.keys import company_key
 from ipo_radar.schema import LiveIPO, Sourced
 
@@ -166,7 +166,10 @@ def _apply_snapshots(ipo: LiveIPO, rows: list[dict]) -> None:
     sampled = latest_stamp.replace(tzinfo=IST)
     for key, value in latest.items():
         if value is not None:
-            ipo.sub[key] = Sourced(value, SOURCE, sampled, note=f"snapshot {latest_stamp:%b %d %H:%M}")
+            ipo.sub[key] = Sourced(
+                value, SOURCE, sampled, note=f"snapshot {latest_stamp:%b %d %H:%M}",
+                source_timestamp=sampled, unit="x",
+            )
     if ipo.open_date is None:
         return
     for stamp, values in parsed:  # later end-of-day snapshots overwrite earlier ones on the same day
@@ -198,8 +201,10 @@ def parse_detail(html: str) -> LiveIPO:
     total_shares = parse_number(rows.get("Total Issue Size"))
     ofs_shares = parse_number(rows.get("Offer for Sale"))
     crore = _CRORE.search(rows.get("Total Issue Size", ""))
+    listing_at = rows.get("Listing At", "")
     ipo = LiveIPO(
-        ipo_id=company_key(name), market=_market(rows.get("Listing At", "")), company=name,
+        ipo_id=company_key(name), market=_market(listing_at), company=name,
+        exchange=normalize_exchange(listing_at),
         open_date=window[0], close_date=window[1], listing_date=listing,
         price_low=low, price_high=high, issue_price=issue_price,
         lot_size=int(lot) if lot else None,

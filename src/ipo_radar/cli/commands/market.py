@@ -78,6 +78,7 @@ def _print_dashboard(ui: Ui, view: service.View, alerts: service.AlertOutcome | 
 
 def _dashboard_json(view: service.View, alerts: service.AlertOutcome | None) -> dict[str, object]:
     return {
+        "schema_version": 2,
         "fetched_at": view.now,
         "sources": view.live.health,
         "model": {"message": view.model_message, "version": view.model_version},
@@ -195,7 +196,6 @@ def _history_row(r: pd.Series) -> HistoryRow:
         market=str(r.get("market", "") or fmt.DASH),
         size_cr=size_m / 10 if size_m is not None else None,
         sub_total=num("sub_total"),
-        gmp_pct=num("gmp_pct_last"),
         open_gain=num("list_open_gain_pct"),
         close_gain=num("list_close_gain_pct"),
     )

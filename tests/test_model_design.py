@@ -25,9 +25,8 @@ def test_segments_group_us_hk_and_other_as_global():
     assert segment_of("MARS") is None and segment_of(None) is None
 
 
-def test_design_rejects_unknown_routing_and_gmp_model():
-    with pytest.raises(ValueError, match="gmp_model"):
-        Design(gmp_model="forest")
+def test_design_rejects_unknown_routing_and_excludes_gmp_model():
+    assert not hasattr(Design(), "gmp_model")
     with pytest.raises(ValueError, match="cannot be routed"):
         Design(routing={"IN_MAIN": "GLOBAL", "IN_SME": "pooled", "GLOBAL": "pooled"})
     with pytest.raises(ValueError, match="unknown segment"):
@@ -46,9 +45,9 @@ def test_default_design_uses_only_defined_sets():
 
 
 # ---- fitting ------------------------------------------------------------------------------------------
-def test_monotone_vector_marks_subscription_and_gmp_only():
-    feats = ["log_sub_total", "log_sub_qib_d1", "gmp_pct_last", "idx_ret_20d", "market", "lot_size"]
-    assert monotone_vector(feats, True) == [1, 1, 1, 0, 0, 0]
+def test_monotone_vector_marks_subscription_only():
+    feats = ["log_sub_total", "log_sub_qib_d1", "idx_ret_20d", "market", "lot_size"]
+    assert monotone_vector(feats, True) == [1, 1, 0, 0, 0]
     assert monotone_vector(feats, False) is None
 
 

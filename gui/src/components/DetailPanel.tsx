@@ -5,7 +5,6 @@ import {
   dateLong,
   dateShort,
   driverLabel,
-  gmpPct,
   istTime,
   marketLabel,
   modelValue,
@@ -36,12 +35,6 @@ export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
   }
 
   const estimate = modelValue(ipo.model);
-  const premium = ipo.gmp?.median ?? null;
-  const premiumPct = gmpPct(ipo.gmp, ipo.issue);
-  const readings = (ipo.gmp?.readings ?? []).filter(
-    (reading): reading is { source: string; value: number; fetched_at?: string | null } =>
-      reading.value !== null && reading.value !== undefined,
-  );
   const latestSub = ipo.subs.find((sub) => sub.fetched_at)?.fetched_at ?? null;
   const caveats = ipo.model?.caveats ?? [];
   const drivers = (ipo.model?.drivers ?? []).slice(0, 4);
@@ -135,10 +128,6 @@ export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
               <dd>{pct(ipo.model?.close_p50)}</dd>
             </div>
             <div>
-              <dt>GMP baseline</dt>
-              <dd>{pct(ipo.model?.baseline_gmp_pct)}</dd>
-            </div>
-            <div>
               <dt>Stage</dt>
               <dd>{ipo.model?.as_of ? ipo.model.as_of.replace(/_/g, " ").toUpperCase() : "—"}</dd>
             </div>
@@ -207,64 +196,7 @@ export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
         </tbody>
       </table>
 
-      <SectionHead index="04" title="Grey-market premium" right="Unofficial" />
-      {premium !== null ? (
-        <>
-          <div className="gmp-line">
-            <strong className={premium > 0 ? "pos" : premium < 0 ? "neg" : ""}>{rupees(premium, true)}</strong>
-            <span>{premiumPct !== null ? `${pct(premiumPct)} of top price` : "premium"}</span>
-          </div>
-          {readings.length ? (
-            <table className="mini">
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th className="num">Premium</th>
-                  <th className="num">Vs top</th>
-                </tr>
-              </thead>
-              <tbody>
-                {readings.map((reading) => (
-                  <tr key={reading.source}>
-                    <td>{reading.source}</td>
-                    <td className="num">{rupees(reading.value, true)}</td>
-                    <td className="num muted">
-                      {ipo.issue.price_high ? pct((reading.value / ipo.issue.price_high) * 100) : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : null}
-          {(ipo.gmp?.conflicts ?? []).map((conflict) => (
-            <p className="note neg" key={conflict}>
-              {conflict}
-            </p>
-          ))}
-          {ipo.gmp?.history ? (
-            <p className="note">
-              Same GMP bucket ({ipo.gmp.history.bucket}): {ipo.gmp.history.n} past IPOs, median{" "}
-              {pct(ipo.gmp.history.median_gain)}, P10 {pct(ipo.gmp.history.p10)} / P90{" "}
-              {pct(ipo.gmp.history.p90)}, {Math.round(ipo.gmp.history.share_positive)}% opened above issue.
-            </p>
-          ) : ipo.gmp?.history_note ? (
-            <p className="note">{ipo.gmp.history_note}.</p>
-          ) : null}
-        </>
-      ) : (
-        <>
-          <p className="muted-line">No GMP reading from any aggregator.</p>
-          {ipo.gmp?.history_note ? <p className="note">{ipo.gmp.history_note}.</p> : null}
-        </>
-      )}
-      {ipo.gmp?.miss_median !== null && ipo.gmp?.miss_median !== undefined && ipo.gmp?.miss_n ? (
-        <p className="note">
-          Across {ipo.gmp.miss_n} past IPOs, GMP% missed the open by {Math.round(ipo.gmp.miss_median)} points at
-          the median.
-        </p>
-      ) : null}
-
-      <SectionHead index="05" title="Risk flags" right={`${flags.length + warnings.length}`} />
+      <SectionHead index="04" title="Risk flags" right={`${flags.length + warnings.length}`} />
       {flags.length || warnings.length ? (
         <ul className="flags">
           {flags.map((flag) => (
@@ -292,7 +224,7 @@ export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
         <p className="muted-line">No flags reported.</p>
       )}
 
-      <SectionHead index="06" title="Read-out" />
+      <SectionHead index="05" title="Read-out" />
       <p className="readout">{ipo.summary}</p>
 
       <div className="cmd">

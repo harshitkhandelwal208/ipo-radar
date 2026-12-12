@@ -2,7 +2,7 @@
 bins, and the per-stage skill flags stored in the bundle.
 
 Records have one row per (test IPO, stage) with the model's p10/p50/p90 (percent), p_pos (calibrated probability),
-the segment-specific training median and base rate, and the GMP and ridge benchmarks where they exist.
+the segment-specific training median and base rate, and the ridge benchmark where it exists.
 """
 from __future__ import annotations
 
@@ -85,14 +85,6 @@ def block(r: pd.DataFrame, rng: np.random.Generator) -> dict:
     yb = (y > 0).astype(float)
     p = o["p_pos"].to_numpy(float)
     out["diff_brier"] = ci((yb - p) ** 2 - (yb - o["base_pos"].to_numpy(float)) ** 2, rng)
-    g = o[o["gmp_pct"].notna()]
-    out["n_gmp"] = len(g)
-    if len(g):
-        gy = g["open_y"].to_numpy(float)
-        gerr = np.abs(gy - g["p50"].to_numpy(float))
-        ggmp = np.abs(gy - g["gmp_pct"].to_numpy(float))
-        out["mae_gmp_rows"], out["mae_gmp"] = float(gerr.mean()), float(ggmp.mean())
-        out["diff_gmp"] = ci(gerr - ggmp, rng)
     lin = o[o["lin_open"].notna()]
     out["n_lin"] = len(lin)
     if len(lin):

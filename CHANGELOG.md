@@ -7,6 +7,11 @@
 - Web interface (`gui/`): a local React dashboard over the existing `ipo` commands, with
   monitor, history and system views. The monitor opens from the saved snapshot and only
   refreshes live when asked. The history table shows a swipe hint on narrow screens.
+- Retired GMP end to end: removed live GMP fetchers (`investorgain`, `ipowatch`, `ipopremium`,
+  `ipocentral`), GMP alerts, schema/CLI/GUI GMP fields, `pre_listing` stage, and GMP model
+  features/linear blending. Versioned live caches and GUI snapshot cache (`version 2`) invalidate
+  unversioned legacy caches, and model bundle contract `v2` refuses legacy GMP bundles before
+  inference while keeping `models/` and archived reports preserved for audit.
 
 ## 0.1.0 - 2026-10-18
 

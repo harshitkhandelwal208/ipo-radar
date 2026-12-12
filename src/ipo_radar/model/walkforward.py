@@ -2,8 +2,7 @@
 in it. Used by the experiments, by the skill flags saved in the bundle, and by the evaluation report.
 
 Baselines are per segment and do not depend on the routing, so every design is scored against the same yardsticks:
-the segment's training median (open and close), its training base rate, a ridge on log total subscription, and the
-GMP reading itself (where one exists).
+the segment's training median (open and close), its training base rate, and a ridge on log total subscription.
 """
 from __future__ import annotations
 
@@ -19,12 +18,11 @@ from ipo_radar.model import features as F
 from ipo_radar.model.design import SEGMENTS, SET_MARKETS, Design, segment_of
 from ipo_radar.model.fitting import adjust_intervals, calibrate_prob, fit_stage, raw_components, shrink_quantiles
 
-LIN_FEATURE = {"day1": "log_sub_total_d1", "day2": "log_sub_total_d2", "close": "log_sub_total",
-               "pre_listing": "log_sub_total"}
+LIN_FEATURE = {"day1": "log_sub_total_d1", "day2": "log_sub_total_d2", "close": "log_sub_total"}
 RIDGE_ALPHA = 10.0
 MIN_RIDGE_ROWS = 30
 RECORD_COLS = ["stage", "year", "market", "segment", "set", "ipo_id", "open_y", "close_y", "p10", "p50", "p90",
-               "p_pos", "close_p50", "med_open", "med_close", "base_pos", "lin_open", "gmp_pct", "used_linear"]
+               "p_pos", "close_p50", "med_open", "med_close", "base_pos", "lin_open"]
 
 
 def expanded_frame(base: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -100,12 +98,10 @@ def run_walk(base: pd.DataFrame, spec: Design, years: Sequence[int], seeds: Sequ
                     continue
                 if keep_models:
                     models[(set_name, stage, year)] = sm
-                comp = raw_components(sm, F.design(te, stage, vocab),
-                                      spec.gmp_model if stage == "pre_listing" else "gbm")
+                comp = raw_components(sm, F.design(te, stage, vocab))
                 lo, hi = adjust_intervals(sm.conf, comp["p10"], comp["p50"], comp["p90"],
                                           te["segment"].tolist())
                 bl = baselines(tr_all, te, stage, vocab)
-                gmp = base["gmp_pct_last"].to_numpy(float)[te["_row"].to_numpy()]
                 recs.append(pd.DataFrame({
                     "stage": stage, "year": year, "market": te["market"].astype(str).to_numpy(),
                     "segment": te["segment"].to_numpy(object), "set": set_name,
@@ -114,7 +110,6 @@ def run_walk(base: pd.DataFrame, spec: Design, years: Sequence[int], seeds: Sequ
                     "p_pos": calibrate_prob(sm, comp["prob_raw"]), "close_p50": comp["close"],
                     "med_open": bl["med_open"].to_numpy(float), "med_close": bl["med_close"].to_numpy(float),
                     "base_pos": bl["base_pos"].to_numpy(float), "lin_open": bl["lin_open"].to_numpy(float),
-                    "gmp_pct": gmp, "used_linear": comp["used_linear"],
                 }))
     records = pd.concat(recs, ignore_index=True) if recs else pd.DataFrame(columns=RECORD_COLS)
     return records, models

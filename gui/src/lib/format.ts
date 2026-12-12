@@ -1,4 +1,4 @@
-import type { Gmp, Ipo, Issue, Model } from "./api";
+import type { Ipo, Model } from "./api";
 
 const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 
@@ -165,15 +165,6 @@ export function subTotal(ipo: Ipo): number | null {
   return ipo.subs.find((sub) => sub.key === "sub_total")?.now ?? null;
 }
 
-export function gmpPct(gmp: Gmp | null | undefined, issue: Issue | null | undefined): number | null {
-  if (!gmp) return null;
-  if (gmp.pct_of_top !== null && gmp.pct_of_top !== undefined) return gmp.pct_of_top;
-  if (gmp.median !== null && gmp.median !== undefined && issue?.price_high) {
-    return (gmp.median / issue.price_high) * 100;
-  }
-  return null;
-}
-
 export function modelValue(model: Model | null | undefined): number | null {
   if (!model) return null;
   if (model.headline !== null && model.headline !== undefined) return model.headline;
@@ -185,7 +176,6 @@ export function driverLabel(key: string): string {
     .replace(/^log_/, "")
     .replace(/_/g, " ")
     .replace(/\bsub\b/g, "SUB")
-    .replace(/\bgmp\b/g, "GMP")
     .replace(/\bidx\b/g, "IDX")
     .toUpperCase();
 }

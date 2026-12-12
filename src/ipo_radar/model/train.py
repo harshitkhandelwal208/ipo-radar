@@ -23,7 +23,7 @@ import pandas as pd
 from ipo_radar import config
 from ipo_radar.model import metrics
 from ipo_radar.model import features as F
-from ipo_radar.model.bundle import Bundle
+from ipo_radar.model.bundle import BUNDLE_CONTRACT_VERSION, Bundle
 from ipo_radar.model.design import DEFAULT_DESIGN, LOCKED_YEARS, PROTOCOL, SELECTION_YEARS, SET_MARKETS, Design, segment_of
 from ipo_radar.model.fitting import fit_stage
 from ipo_radar.model.search import choose_shrink
@@ -40,7 +40,6 @@ class TrainReport:
     seeds: list[int]
     stages: dict[str, dict]
     design: dict
-    gmp_rows: dict[str, dict[str, int]]
     skill: dict
     recent: dict
     shrink: dict
@@ -68,7 +67,7 @@ def _stage_summary(sm) -> dict:
         return {"trained": False}
     return {"trained": True, "n_open": sm.n_open, "n_close": sm.n_close, "n_by_market": sm.n_by_market,
             "calibrated": sm.iso is not None, "conformal": dict(sm.conf), "conformal_residuals": dict(sm.conf_n),
-            "gmp_linear": sm.gmp_linear is not None, "n_features": len(sm.features),
+            "n_features": len(sm.features),
             "core_by_market": {m: list(v) for m, v in sm.core.items()}}
 
 
@@ -125,21 +124,17 @@ def train(df: pd.DataFrame | None = None, out_dir: Path = config.MODELS, seed: i
     bundle = Bundle(version=version, trained_at=now.isoformat(timespec="seconds"), n_rows=len(usable),
                     stages=pooled, vocab=vocab, seed=seed, seeds=seed_list, design=spec.as_dict(),
                     routing=dict(spec.routing), alt_sets=sets, skill=skill, recent=recent, shrink=shrink,
-                    params=dict(params or {}), protocol=PROTOCOL)
+                    params=dict(params or {}), protocol=PROTOCOL, contract_version=BUNDLE_CONTRACT_VERSION)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw.to_parquet(out_dir / "selection_records.parquet", index=False)
     latest_raw.to_parquet(out_dir / "latest_records.parquet", index=False)
     model_path = out_dir / "bundle.joblib"
     metrics_path = out_dir / "train_report.json"
     _atomic_write(model_path, lambda p: joblib.dump(bundle, p))
-    gmp_rows: dict[str, dict[str, int]] = {}
-    if "pre_listing" in pooled:
-        gmp_rows = {seg: {str(y): n for y, n in years.items()}
-                    for seg, years in pooled["pre_listing"].gmp_counts.items()}
     report = TrainReport(
         version=version, trained_at=bundle.trained_at, n_rows=len(usable), quick=quick,
         params=dict(params or {}), seeds=seed_list,
-        stages={s: _stage_summary(pooled.get(s)) for s in F.STAGES}, design=spec.as_dict(), gmp_rows=gmp_rows,
+        stages={s: _stage_summary(pooled.get(s)) for s in F.STAGES}, design=spec.as_dict(),
         skill=skill, recent=recent, shrink=shrink, shrink_table=shrink_table, data_hash=dhash,
         model_path=str(model_path), metrics_path=str(metrics_path),
         warnings=warnings,

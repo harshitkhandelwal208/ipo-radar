@@ -11,7 +11,7 @@ PROCESSED = ROOT / "data" / "processed"
 MODELS = ROOT / "models"
 CONFIG_DIR = Path(os.environ.get("IPO_RADAR_CONFIG", Path.home() / ".config" / "ipo-radar"))
 CONFIG_FILE = CONFIG_DIR / "config.toml"
-STATE_DB = CONFIG_DIR / "state.sqlite"  # alert dedupe + GMP/subscription history
+STATE_DB = CONFIG_DIR / "state.sqlite"  # alert dedupe + subscription snapshot history
 LIVE_CACHE = CONFIG_DIR / "live-cache"
 USER_AGENT = "ipo-radar/0.1 (personal research tool; contact: local user)"
 

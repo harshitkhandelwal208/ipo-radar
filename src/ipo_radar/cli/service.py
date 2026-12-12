@@ -44,7 +44,7 @@ def load_history_or_note() -> tuple[pd.DataFrame | None, str | None]:
     try:
         return backend.load_history(), None
     except backend.HistoryMissing:
-        return None, "no history yet: percentiles and the GMP comparison need `ipo data build`"
+        return None, "no history yet: percentiles need `ipo data build`"
     except Exception as exc:  # a corrupt file must not stop the live dashboard
         return None, f"history unreadable ({type(exc).__name__}): rebuild it with `ipo data build`"
 

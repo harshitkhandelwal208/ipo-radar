@@ -115,28 +115,6 @@ def test_subscription_percentiles_use_same_segment_only():
     assert nii.pctile == 17 and nii.pctile_n == 6
 
 
-def test_gmp_history_bucket_needs_enough_past_ipos():
-    # 71% sits in the '50 to 75%' bucket: two history rows only, too few to describe
-    a = build_analysis(tonbo(), None, now=now(), history=history_frame())
-    assert a.gmp.history is None
-    assert "too few" in (a.gmp.history_note or "")
-    assert a.gmp.miss_n == 6 and a.gmp.miss_median is not None
-
-
-def test_gmp_history_describes_a_populated_bucket():
-    frame = history_frame()
-    extra = frame.iloc[[3]].copy()
-    for i in range(4):  # make the 50-75% bucket hold five IPOs
-        row = extra.copy()
-        row["gmp_pct_last"] = 60.0 + i
-        row["list_open_gain_pct"] = 40.0 + i
-        frame = pd.concat([frame, row], ignore_index=True)
-    a = build_analysis(tonbo(), None, now=now(), history=frame)
-    assert a.gmp.history is not None and a.gmp.history.n >= 5
-    assert a.gmp.history.bucket == "50 to 75%"
-    assert 0 <= a.gmp.history.share_positive <= 100
-
-
 def test_no_model_caveat_marks_the_median_as_the_headline():
     ipo = tonbo()
     a = build_analysis(ipo, no_model_predict(ipo), now=now(), unused={"pre_open": WORSE_REASON})
@@ -207,14 +185,13 @@ def test_subscription_difference_is_not_turned_into_a_flag():
     assert a.warnings == [line]                        # kept as written by live.merge
 
 
-def test_flags_cover_ofs_conflicts_stale_and_sme():
+def test_flags_cover_ofs_qib_and_sme():
     a = build_analysis(hd_fire_sme_conflict(), fake_predict(hd_fire_sme_conflict()), now=now())
     labels = {f.label for f in a.flags}
-    assert "GMP sources disagree" in labels
-    assert "stale GMP" in labels  # ipowatch reading is 3 hours old
     assert "QIB 0.60x" in labels  # closing today, QIB under 1x
     assert "SME platform" in labels
     assert "retail-only demand" in labels  # retail 3.0x while QIB 0.6x and NII 0.8x
+    assert not any("gmp" in label.lower() for label in labels)
     assert a.summary.startswith("Estimate:")
 
 
@@ -243,17 +220,17 @@ def test_missing_values_stay_none_through_the_analysis():
     a = build_analysis(bare, None, now=now())
     assert a.issue.price_low is None and a.issue.min_retail is None and a.issue.size_cr is None
     assert all(s.now is None for s in a.subs)
-    assert a.gmp.median is None and a.gmp.readings == []
     assert a.model is None
-    assert "No grey-market reading" in a.summary
+    assert "gmp" not in a.summary.lower()
     as_json = to_jsonable(a)
-    assert as_json["issue"]["min_retail"] is None and as_json["gmp"]["median"] is None
+    assert as_json["issue"]["min_retail"] is None and "gmp" not in as_json
 
 
 def test_summary_is_explicitly_an_estimate():
     a = build_analysis(tonbo(), fake_predict(tonbo()), now=now())
     assert a.summary.startswith("Estimate: the model puts the listing-open gain at +12%")
     assert "can be wrong" in a.summary
+    assert "gmp" not in a.summary.lower()
 
 
 def test_predict_all_skips_listed_and_reports_failures():
@@ -276,11 +253,11 @@ def test_to_jsonable_maps_nan_dates_and_tuples():
 
 def test_health_from_warnings_marks_down_ok_and_unknown():
     ipos = fake_ipos()
-    ipos[0].warnings = ["nse unavailable: HTTP 503", "GMP unavailable: GMP module not available"]
+    ipos[0].warnings = ["nse unavailable: HTTP 503"]
     status = {s.name: s for s in health_from(ipos)}
+    assert set(status) == {"nse", "chittorgarh"}
     assert status["nse"].state == "down" and status["nse"].detail == "HTTP 503"
     assert status["chittorgarh"].state == "ok"
-    assert status["gmp"].state == "down"
     assert {s.state for s in health_from([])} == {"unknown"}
 
 

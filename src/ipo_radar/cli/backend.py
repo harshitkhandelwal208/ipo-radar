@@ -29,9 +29,9 @@ from ipo_radar.schema import LiveIPO, Prediction
 
 LIVE_MAX_AGE_S = 300   # `ipo live` and `ipo show` reuse the merged cache up to this age, then fetch again
 NOT_TRAINED = "model not trained yet: run `ipo train`"
-SOURCES = ("nse", "chittorgarh", "gmp")
+SOURCES = ("nse", "chittorgarh")
 TIMER_NAME = f"{daemon.SERVICE_NAME}.timer"
-_UNAVAILABLE = re.compile(r"^(nse|chittorgarh|GMP) unavailable: (.*)$")
+_UNAVAILABLE = re.compile(r"^(nse|chittorgarh) unavailable: (.*)$")
 
 
 class ModelUnavailable(Exception):
@@ -68,8 +68,7 @@ def health_from(ipos: list[LiveIPO]) -> list[SourceStatus]:
         for warning in ipo.warnings:
             match = _UNAVAILABLE.match(warning)
             if match:
-                name = "gmp" if match.group(1) == "GMP" else match.group(1)
-                down.setdefault(name, match.group(2))
+                down.setdefault(match.group(1), match.group(2))
     out = []
     for name in SOURCES:
         if name in down:

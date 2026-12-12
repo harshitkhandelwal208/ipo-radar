@@ -99,15 +99,9 @@ def test_sme_lot_size_comes_from_kaggle(df):
     assert _row(df, "IN_SME:620").lot_size == pytest.approx(6000)
 
 
-def test_gmp_only_from_gmp_sources_and_open_never_set(df):
-    assert df.gmp_open.isna().all() and df.gmp_pct_open.isna().all()
-    assert df.loc[df.gmp_last.notna(), "ipo_id"].tolist() == ["IN_MAIN:613", "IN_MAIN:356", "IN_SME:620", "IN_SME:382"]
-
-
-def test_gmp_value_and_percent_of_issue_price(df):
-    r = _row(df, "IN_MAIN:613")          # Gland Pharma, issue 1500, GMP 118
-    assert r.gmp_last == pytest.approx(118.0)
-    assert r.gmp_pct_last == pytest.approx(118.0 / 1500 * 100)
+def test_india_build_emits_no_gmp_columns():
+    df_out = I.build_india(FIX, FIXK, as_of=AS_OF)
+    assert not any("gmp" in c for c in df_out.columns)
 
 
 def test_n_missing_core_counts_the_four_core_fields(df):
@@ -126,8 +120,7 @@ def test_build_stats_report_counts():
     I.build_india(FIX, FIXK, as_of=AS_OF, stats=stats)
     assert stats["hf_share_count_cells_blanked"] >= 1
     assert stats["bar_inconsistent_high_low_blanked"] >= 1
-    assert stats["hf_gmp_matched"] == 2
-    assert stats["nikhil_gmp_used"] == 1
+    assert not any("gmp" in k for k in stats)
 
 
 def test_coverage_table_lists_each_market(df):
@@ -254,23 +247,17 @@ def test_listing_price_disagreement_threshold(tmp_path, factor, kept):
     assert (not np.isnan(gain)) is kept
 
 
-def test_nikhil_gmp_rejected_when_it_disagrees_with_hf(tmp_path):
+def test_nikhil_gmp_column_is_ignored_while_non_gmp_fields_stay(tmp_path):
     hf, kg = _copy(tmp_path)
     p = kg / KS.KAGGLE_SLUGS["nikhil"] / "Mainline IPO GMP Performance.csv"
     g = pd.read_csv(p)
     g["GMP"] = g["GMP"] * 2
     g.to_csv(p, index=False)
     stats: dict[str, int] = {}
-    out = I.build_india(hf, kg, as_of=AS_OF, stats=stats)
-    assert stats["nikhil_gmp_used"] == 0
-    assert _row(out, "IN_MAIN:613").gmp_last == pytest.approx(118.0)   # HF value still stands
-
-
-def test_nikhil_gmp_validated_when_it_agrees(df):
-    assert _row(df, "IN_MAIN:613").gmp_last == pytest.approx(118.0)
-    stats: dict[str, int] = {}
-    I.build_india(FIX, FIXK, as_of=AS_OF, stats=stats)
-    assert stats["nikhil_gmp_agreement_pct"] == 100.0
+    out_modified = I.build_india(hf, kg, as_of=AS_OF, stats=stats)
+    out_orig = I.build_india(FIX, FIXK, as_of=AS_OF)
+    pd.testing.assert_frame_equal(out_modified, out_orig)
+    assert not any("gmp" in k for k in stats)
 
 
 # ---- date and universe boundaries ----------------------------------------------------------------

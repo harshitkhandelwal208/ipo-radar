@@ -140,7 +140,7 @@ export function HistoryView() {
         <ErrorNote title="History unavailable" message={error} hint="Run `ipo doctor` to check the history table." />
       ) : null}
 
-      <p className="history-swipe">Swipe the table for sub, GMP and gains →</p>
+      <p className="history-swipe">Swipe the table for sub and listing gains →</p>
 
       <div className="table-wrap history-table-wrap">
         <table className="ipo-table history-table">
@@ -151,7 +151,6 @@ export function HistoryView() {
               <th>Market</th>
               <th className="th-right">Size</th>
               <th className="th-right">Sub</th>
-              <th className="th-right">GMP</th>
               <th className="th-right">Open gain</th>
               <th className="th-right">Close gain</th>
             </tr>
@@ -159,7 +158,7 @@ export function HistoryView() {
           <tbody>
             {loading && !rows.length ? (
               <tr>
-                <td colSpan={8} className="table-state">
+                <td colSpan={7} className="table-state">
                   <LoadingLine label="Reading the history table" />
                 </td>
               </tr>
@@ -167,7 +166,7 @@ export function HistoryView() {
 
             {!loading && !error && !rows.length ? (
               <tr>
-                <td colSpan={8} className="table-state">
+                <td colSpan={7} className="table-state">
                   <EmptyState>No past IPOs match this search.</EmptyState>
                 </td>
               </tr>
@@ -197,14 +196,13 @@ export function HistoryView() {
                   <td className="cell-market">{marketLabel(row.market)}</td>
                   <td className="num">{millionToCrore(row.issue_size_m)}</td>
                   <td className="num">{times(row.sub_total)}</td>
-                  <td className={`num ${tone(row.gmp_pct_last)}`}>{pct(row.gmp_pct_last)}</td>
                   <td className={`num ${tone(row.list_open_gain_pct)}`}>{pct(row.list_open_gain_pct)}</td>
                   <td className={`num ${tone(row.list_close_gain_pct)}`}>{pct(row.list_close_gain_pct)}</td>
                 </tr>
 
                 {expanded === row.ipo_id ? (
                   <tr className="expand-row">
-                    <td colSpan={8}>
+                    <td colSpan={7}>
                       <div className="history-detail">
                         <div className="history-group">
                           <h3>Pricing</h3>
@@ -277,10 +275,6 @@ export function HistoryView() {
                         <div className="history-group">
                           <h3>Performance</h3>
                           <dl>
-                            <div>
-                              <dt>GMP last</dt>
-                              <dd>{pct(row.gmp_pct_last)}</dd>
-                            </div>
                             <div>
                               <dt>Open gain</dt>
                               <dd className={tone(row.list_open_gain_pct)}>{pct(row.list_open_gain_pct)}</dd>

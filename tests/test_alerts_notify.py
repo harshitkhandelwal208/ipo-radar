@@ -87,13 +87,13 @@ def test_ntfy_non_ascii_title_is_rfc2047_encoded_and_does_not_crash():
     notifier = NtfyNotifier("ipo-radar-x", client=_client(lambda r: (seen.append(r), httpx.Response(200))[1]),
                             sleep=NO_SLEEP)
     title = "Ünïcode Ltd ₹ closes today"
-    notifier.send(_alert(title=title, body="QIB 3.2x · GMP ₹25"))
+    notifier.send(_alert(title=title, body="QIB 3.2x · Band ₹100"))
 
     header = seen[0].headers["Title"]
     assert header.startswith("=?UTF-8?B?") and header.endswith("?=")
     encoded = header[len("=?UTF-8?B?"):-2]
     assert base64.b64decode(encoded).decode("utf-8") == title
-    assert seen[0].content.decode("utf-8") == "QIB 3.2x · GMP ₹25"
+    assert seen[0].content.decode("utf-8") == "QIB 3.2x · Band ₹100"
 
 
 def test_ntfy_ascii_title_is_sent_unchanged_and_whitespace_collapsed():

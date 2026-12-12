@@ -29,32 +29,6 @@ export interface Sub {
   fetched_at: string | null;
 }
 
-export interface GmpReading {
-  source: string;
-  value: number | null;
-  fetched_at?: string | null;
-}
-
-export interface GmpHistory {
-  bucket: string;
-  n: number;
-  median_gain: number;
-  p10: number;
-  p90: number;
-  share_positive: number;
-}
-
-export interface Gmp {
-  readings: GmpReading[];
-  median: number | null;
-  pct_of_top: number | null;
-  conflicts?: string[];
-  history?: GmpHistory | null;
-  history_note?: string | null;
-  miss_median?: number | null;
-  miss_n?: number | null;
-}
-
 export interface Model {
   as_of?: string;
   p10: number | null;
@@ -67,7 +41,6 @@ export interface Model {
   no_skill?: boolean;
   p_positive: number | null;
   close_p50: number | null;
-  baseline_gmp_pct: number | null;
   reliable?: boolean;
   drivers?: [string, number][];
   caveats?: string[];
@@ -91,7 +64,6 @@ export interface Ipo {
   timeline: Timeline;
   issue: Issue;
   subs: Sub[];
-  gmp: Gmp;
   model: Model | null;
   flags: Flag[];
   warnings: string[];
@@ -106,6 +78,8 @@ export interface SourceState {
 }
 
 export interface Dashboard {
+  schema_version?: number;
+  cache_version?: number;
   fetched_at: string;
   sources: SourceState[];
   model: { message: string | null; version: string | null };
@@ -142,8 +116,6 @@ export interface HistoryRow {
   sub_employee: number | null;
   sub_shareholder: number | null;
   sub_total: number | null;
-  gmp_last: number | null;
-  gmp_pct_last: number | null;
   list_open_gain_pct: number | null;
   list_high_gain_pct: number | null;
   list_low_gain_pct: number | null;

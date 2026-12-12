@@ -43,17 +43,17 @@ def test_wal_mode_is_enabled(tmp_path):
 def test_snapshots_return_latest_per_ipo(tmp_path):
     with State(tmp_path / "s.sqlite") as st:
         assert st.last_snapshot("ipo1") is None
-        st.save_snapshot("ipo1", {"gmp": 10.0, "sub": {"sub_total": 0.5}})
-        st.save_snapshot("ipo1", {"gmp": 25.0, "sub": {"sub_total": 1.2}})
-        st.save_snapshot("ipo2", {"gmp": None, "sub": {}})
-        assert st.last_snapshot("ipo1") == {"gmp": 25.0, "sub": {"sub_total": 1.2}}
-        assert st.last_snapshot("ipo2") == {"gmp": None, "sub": {}}
+        st.save_snapshot("ipo1", {"status": "open", "sub": {"sub_total": 0.5}})
+        st.save_snapshot("ipo1", {"status": "open", "sub": {"sub_total": 1.2}})
+        st.save_snapshot("ipo2", {"status": "open", "sub": {}})
+        assert st.last_snapshot("ipo1") == {"status": "open", "sub": {"sub_total": 1.2}}
+        assert st.last_snapshot("ipo2") == {"status": "open", "sub": {}}
 
 
 def test_save_snapshot_rejects_nan_instead_of_storing_invalid_json(tmp_path):
     with State(tmp_path / "s.sqlite") as st:
         with pytest.raises(ValueError):
-            st.save_snapshot("ipo1", {"gmp": float("nan")})
+            st.save_snapshot("ipo1", {"sub": {"sub_total": float("nan")}})
         assert st.last_snapshot("ipo1") is None
 
 
@@ -61,9 +61,9 @@ def test_prune_drops_old_rows_but_keeps_newest_snapshot_per_ipo(tmp_path):
     with State(tmp_path / "s.sqlite") as st:
         st.mark_sent(_alert("old"))
         st.mark_sent(_alert("new"))
-        st.save_snapshot("ipo1", {"gmp": 1.0})
-        st.save_snapshot("ipo1", {"gmp": 2.0})
-        st.save_snapshot("ipo2", {"gmp": 3.0})
+        st.save_snapshot("ipo1", {"sub_total": 1.0})
+        st.save_snapshot("ipo1", {"sub_total": 2.0})
+        st.save_snapshot("ipo2", {"sub_total": 3.0})
         ancient = "2000-01-01T00:00:00+00:00"
         with st._conn:
             st._conn.execute("UPDATE sent_alerts SET sent_at = ? WHERE key = 'old'", (ancient,))
@@ -74,5 +74,5 @@ def test_prune_drops_old_rows_but_keeps_newest_snapshot_per_ipo(tmp_path):
         assert removed == 2  # one sent mark and ipo1's older snapshot; ipo2's only snapshot is kept
         assert st.already_sent("old") is False
         assert st.already_sent("new") is True
-        assert st.last_snapshot("ipo1") == {"gmp": 2.0}
-        assert st.last_snapshot("ipo2") == {"gmp": 3.0}
+        assert st.last_snapshot("ipo1") == {"sub_total": 2.0}
+        assert st.last_snapshot("ipo2") == {"sub_total": 3.0}

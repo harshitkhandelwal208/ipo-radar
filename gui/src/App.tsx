@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Dashboard, type Ipo } from "./lib/api";
-import { gmpPct, modelValue, statusRank, subTotal } from "./lib/format";
+import { modelValue, statusRank, subTotal } from "./lib/format";
 import { DetailPanel } from "./components/DetailPanel";
 import { FilterRail } from "./components/FilterRail";
 import { HistoryView } from "./components/HistoryView";
@@ -110,8 +110,6 @@ export default function App() {
       switch (sort.key) {
         case "sub":
           return subTotal(ipo);
-        case "gmp":
-          return gmpPct(ipo.gmp, ipo.issue);
         case "p50":
           return modelValue(ipo.model);
         default:
@@ -129,7 +127,6 @@ export default function App() {
           result = compareText(a.timeline.closes, b.timeline.closes);
           break;
         case "sub":
-        case "gmp":
         case "p50":
           result = compareNumber(value(a), value(b));
           break;
@@ -214,7 +211,7 @@ export default function App() {
 
               <div className="monitor-note">
                 <span>Select a row for the full profile · press / to search</span>
-                <span className="swipe-hint">Swipe the table for GMP, P50 and flags →</span>
+                <span className="swipe-hint">Swipe the table for sub, P50 and flags →</span>
                 <span>
                   {filtered.length} shown · order {orderLabel}
                 </span>
@@ -247,9 +244,9 @@ export default function App() {
         ) : null}
 
         <footer className="foot">
-          <p>Estimates only — not investment advice. Grey-market data is unofficial and untimed.</p>
+          <p>Estimates only — not investment advice.</p>
           <p>
-            IPO Radar 0.1.0 · Model {dashboard?.model?.version || "—"} · Sources NSE / Chittorgarh / GMP
+            IPO Radar 0.1.0 · Model {dashboard?.model?.version || "—"} · Sources NSE / Chittorgarh
           </p>
         </footer>
       </div>

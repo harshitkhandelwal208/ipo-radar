@@ -29,7 +29,7 @@ from ipo_radar.model.kaggle_job import Result
 FEATURES_STUB = '''"""Test stand-in for ipo_radar.model.features."""
 import pandas as pd
 
-FEATURES = ["sub_total", "gmp_pct_last", "issue_size_m", "fresh_issue_pct"]
+FEATURES = ["sub_total", "issue_size_m", "fresh_issue_pct"]
 
 
 def asof_expand(df):
@@ -52,7 +52,7 @@ import joblib
 import lightgbm as lgb
 
 from ipo_radar.model import features, tune
-from ipo_radar.model.bundle import Bundle, StageModels
+from ipo_radar.model.bundle import BUNDLE_CONTRACT_VERSION, Bundle, StageModels
 
 
 @dataclass
@@ -85,7 +85,7 @@ def train(df=None, out_dir=Path("models"), seed=7, quick=False, params=None, see
         raise ValueError("no stage had enough rows")
     now = datetime.now(timezone.utc)
     bundle = Bundle(version="stub", trained_at=now.isoformat(timespec="seconds"), n_rows=len(usable),
-                    stages=stages, vocab=vocab, seed=seed)
+                    stages=stages, vocab=vocab, seed=seed, contract_version=BUNDLE_CONTRACT_VERSION)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, out / "bundle.joblib")

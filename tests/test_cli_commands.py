@@ -38,7 +38,7 @@ class Env:
         self.history: pd.DataFrame | None = None
         self.channels: list = []
         self.sources: list[live_health.SourceHealth] = [
-            live_health.SourceHealth(n, True, 12.0, f"{n} ok", None) for n in ("nse", "chittorgarh", "gmp", "ntfy")]
+            live_health.SourceHealth(n, True, 12.0, f"{n} ok", None) for n in ("nse", "chittorgarh", "ntfy")]
         self.refresh_calls: list[bool] = []
         self.unused: dict[str, str] = {}   # stage -> why the model is not the headline there
 
@@ -94,7 +94,7 @@ def test_fetch_happy_path_shows_dashboard_footer_and_no_notifier_note(env):
     assert r.exit_code == 0, r.output
     assert "Tonbo Imaging" in r.output
     assert "model not trained yet: run `ipo train`" in r.output
-    assert "sources  nse ok · chittorgarh ok · gmp ok" in r.output
+    assert "sources  nse ok · chittorgarh ok" in r.output
     assert "newest reading" in r.output
     assert "no notifier configured: run `ipo alerts setup`" in r.output
 
@@ -159,11 +159,13 @@ def test_fetch_json_parses_and_keeps_missing_as_null(env):
     env.model_error = None
     r = run(["fetch", "--json"])
     data = json.loads(r.output)
+    assert data["schema_version"] == 2
     assert data["model"] == {"message": None, "version": "test-1"}
     zetwerk = next(i for i in data["ipos"] if i["company"].startswith("Zetwerk"))
     assert zetwerk["issue"]["min_retail"] is not None
-    assert zetwerk["gmp"]["median"] is None          # no reading: null, never 0
+    assert "gmp" not in zetwerk
     assert all(s["now"] is None for s in zetwerk["subs"])
+    assert "gmp" not in r.output.lower()
     assert data["alerts"]["status"] == "no_notifier"
 
 
@@ -208,9 +210,11 @@ def test_live_json(env):
 def test_show_has_every_section_and_the_advice_line(env):
     r = run(["--plain", "show", "tonbo"])
     assert r.exit_code == 0, r.output
-    for section in ("Issue", "Subscription", "GMP (unofficial grey market)", "Model estimate",
+    for section in ("Issue", "Subscription", "Model estimate",
                     "Risk flags", "Summary (estimate)"):
         assert section in r.output
+    assert "GMP (unofficial grey market)" not in r.output
+    assert "gmp" not in r.output.lower()
     assert "min retail ₹14,700" in r.output
     assert "not investment advice" in r.output
     assert "OFS 100%" in r.output and "issue day 1 of 5" in r.output
@@ -240,10 +244,10 @@ def test_show_unknown_name_suggests_the_nearest(env):
 def test_show_missing_history_is_a_note_not_a_failure(env):
     r = run(["--plain", "show", "tonbo"])
     assert r.exit_code == 0
-    assert "no history yet: percentiles and the GMP comparison need `ipo data build`" in r.output
+    assert "no history yet: percentiles need `ipo data build`" in r.output
 
 
-def test_show_with_history_shows_percentiles_and_gmp_context(env):
+def test_show_with_history_shows_percentiles(env):
     env.history = history_frame()
     r = run(["--plain", "show", "tonbo"])
     assert r.exit_code == 0
@@ -256,6 +260,7 @@ def test_show_json_is_valid_and_has_no_secret_fields(env):
     assert data["company"] == "Tonbo Imaging India Limited"
     assert data["model"]["p50"] == 12.0
     assert "token" not in json.dumps(data).lower()
+    assert "gmp" not in json.dumps(data).lower()
 
 
 # ---- history ----------------------------------------------------------------------------------------
@@ -631,8 +636,7 @@ def test_is_the_console_script_target(env):
 
 
 # ---- model skill marker, warnings shown once, global flag after the command ----------------------------
-NO_SKILL_FOOTER = ("~ no demonstrated skill over the historical median at this stage (see docs/MODEL_REPORT.md); "
-                   "the grey-market premium is often the better guide")
+NO_SKILL_FOOTER = "~ no demonstrated skill over the historical median at this stage (see docs/MODEL_REPORT.md)"
 
 
 def test_dashboard_marks_a_p50_without_demonstrated_skill(env):
@@ -675,10 +679,11 @@ def test_subscription_warning_appears_once_in_show(env):
     assert r.output.count(line) == 1
 
 
-def test_gmp_conflict_appears_once_in_show(env):
-    r = run(["--plain", "show", "HD Fire"], columns=160)
+def test_history_json_excludes_gmp_columns(env):
+    env.history = history_frame()
+    r = run(["history", "--json"])
     assert r.exit_code == 0
-    assert r.output.count("GMP sources disagree: 90 (investorgain) vs 150 (ipowatch)") == 1
+    assert "gmp" not in r.output.lower()
 
 
 def test_plain_is_accepted_after_the_command(env):

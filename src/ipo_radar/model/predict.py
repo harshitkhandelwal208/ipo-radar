@@ -1,11 +1,11 @@
 """Serving: one live IPO in, one schema.Prediction out.
 
 The stage comes from the live state: before the issue opens -> pre_open; while it is open -> day1 or day2 by the
-latest day with data; after close -> close; after close with a live GMP reading -> pre_listing. The segment (IN_MAIN,
-IN_SME, GLOBAL) decides which trained model set answers, as the bundle's routing says. Market context comes from the
-public data.context.live_context (live NSE values for India, cached per hour). `drivers` are LightGBM pred_contrib
-values rescaled to the p50 move in percentage points: an approximation, because the model works on the transformed
-scale.
+latest day with data (or close on the last day when live subscription is present); after close -> close. The segment
+(IN_MAIN, IN_SME, GLOBAL) decides which trained model set answers, as the bundle's routing says. Market context comes
+from the public data.context.live_context (live NSE values for India, cached per hour). `drivers` are LightGBM
+pred_contrib values rescaled to the p50 move in percentage points: an approximation, because the model works on the
+transformed scale.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from ipo_radar import config
 from ipo_radar.data import context as ctx_mod
 from ipo_radar.model import ModelNotTrained
 from ipo_radar.model import features as F
-from ipo_radar.model.bundle import Bundle, StageModels
+from ipo_radar.model.bundle import BUNDLE_CONTRACT_VERSION, Bundle, StageModels
 from ipo_radar.model.design import segment_of
 from ipo_radar.model.fitting import adjust_intervals, calibrate_prob, raw_components, shrink_quantiles
 from ipo_radar.schema import CONTEXT_COLS, LiveIPO, Prediction
@@ -34,7 +34,6 @@ TOP_DRIVERS = 6
 CLOSED_STATUS = ("closed", "allotment", "listing_today", "listed")
 SUB_KEYS = ("sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail", "sub_employee", "sub_shareholder",
             "sub_total")
-GMP_CAVEAT = "live GMP is earlier than the final pre-listing reading the model was trained on"
 VALUATION_CAVEAT = "valuation and financial ratios are not in the live feed; the model treats them as unknown"
 NO_CLEAR_CAVEAT = ("no clear difference from the historical median at this stage: no demonstrated skill over it")
 SHRINK_CAVEAT = "estimate shrunk toward the historical median at this stage (release weight, selected on 2022-2024)"
@@ -50,6 +49,29 @@ def _model_file(path: Path) -> Path:
     return path if path.suffix == ".joblib" else path / "bundle.joblib"
 
 
+def validate_bundle(obj: object, *, label: str = "bundle") -> Bundle:
+    """Verify that `obj` matches the active GMP-free contract before inference; raises ModelNotTrained otherwise."""
+    if not isinstance(obj, Bundle):
+        raise ModelNotTrained(f"{label} is not a model bundle: run `ipo train`")
+    if getattr(obj, "contract_version", None) != BUNDLE_CONTRACT_VERSION:
+        raise ModelNotTrained(
+            f"the saved model uses incompatible contract version {getattr(obj, 'contract_version', 'legacy')!r}: "
+            "run `ipo train`"
+        )
+    design = getattr(obj, "design", None) or {}
+    if isinstance(design, dict) and "gmp_model" in design:
+        raise ModelNotTrained("the saved model references retired GMP design settings: run `ipo train`")
+    for models in [obj.stages, *obj.alt_sets.values()]:
+        for stage, sm in models.items():
+            if stage not in F.STAGES:
+                raise ModelNotTrained(f"the saved model contains retired/unknown stage {stage!r}: run `ipo train`")
+            if getattr(sm, "gmp_linear", None) is not None or any("gmp" in f for f in sm.features):
+                raise ModelNotTrained("the saved model references retired GMP features: run `ipo train`")
+            if sm.features != F.stage_features(stage):
+                raise ModelNotTrained("the saved model was built with another feature set: run `ipo train`")
+    return obj
+
+
 def load_model(path: Path | None = None) -> Bundle:
     """The saved bundle (default config.MODELS), reloaded when the file changes. Raises ModelNotTrained when none."""
     file = _model_file(Path(config.MODELS if path is None else path))
@@ -61,13 +83,7 @@ def load_model(path: Path | None = None) -> Bundle:
 @functools.lru_cache(maxsize=4)
 def _load_cached(file: str, mtime_ns: int) -> Bundle:
     obj = joblib.load(file)
-    if not isinstance(obj, Bundle):
-        raise ModelNotTrained(f"{file} is not a model bundle: run `ipo train`")
-    for models in [obj.stages, *obj.alt_sets.values()]:
-        for stage, sm in models.items():
-            if sm.features != F.stage_features(stage):
-                raise ModelNotTrained("the saved model was built with another feature set: run `ipo train`")
-    return obj
+    return validate_bundle(obj, label=file)
 
 
 def _shrink_weight(bundle: Bundle, stage: str) -> float:
@@ -95,8 +111,6 @@ def choose_stage(live: LiveIPO, today: date | None = None) -> tuple[str, list[st
     today = today or date.today()
     days = sorted(d for d, values in live.sub_by_day.items() if values)
     if live.status in CLOSED_STATUS:
-        if F.live_gmp_pct(live) is not None:
-            return "pre_listing", [GMP_CAVEAT]
         caveats = [] if any(_has_value(live, k) for k in SUB_KEYS) else [
             "issue closed but the final subscription is not published yet"]
         return "close", caveats
@@ -188,7 +202,7 @@ def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = Non
             context: Mapping[str, float] | None = None, today: date | None = None) -> Prediction:
     """Estimate the listing gain for one live IPO. `as_of` overrides the stage chosen from the live state; `context`
     overrides the market context (default: live_context_for)."""
-    b = bundle if bundle is not None else load_model()
+    b = validate_bundle(bundle, label="supplied bundle") if bundle is not None else load_model()
     caveats: list[str] = []
     if as_of is None:
         stage, caveats = choose_stage(live, today)
@@ -211,8 +225,7 @@ def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = Non
     if list(row.columns) != sm.features:
         raise ModelNotTrained("the input columns do not match the saved model: run `ipo train`")
 
-    gmp_mode = b.design.get("gmp_model", "gbm") if stage == "pre_listing" else "gbm"
-    comp = raw_components(sm, row, gmp_mode)
+    comp = raw_components(sm, row)
     lo, hi = adjust_intervals(sm.conf, comp["p10"], comp["p50"], comp["p90"], [segment])
     p10, p50, p90 = float(lo[0]), float(comp["p50"][0]), float(hi[0])
     model_range = (p10, p50, p90)
@@ -229,10 +242,6 @@ def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = Non
     prob = float(calibrate_prob(sm, comp["prob_raw"])[0])
     if sm.iso is None:
         caveats.append("probability not calibrated: too few out-of-fold points in training")
-    if gmp_mode != "gbm" and stage == "pre_listing" and not comp["used_linear"][0]:
-        caveats.append("linear GMP model needs GMP and total subscription; GBM used")
-    if stage == "pre_listing" and live.issue_price is None and F.live_gmp_pct(live) is not None:
-        caveats.append("GMP percent is measured against the top of the price band (issue price not final)")
     close = float(comp["close"][0])
     close = close if math.isfinite(close) else None
 
@@ -258,6 +267,6 @@ def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = Non
         open_gain_pct_p10=p10, open_gain_pct_p50=p50, open_gain_pct_p90=p90,
         p_positive_open=prob, close_gain_pct_p50=close,
         drivers=_drivers(sm.q50, row, z50, float(comp["gbm"][0, 1])),
-        baseline_gmp_pct=F.live_gmp_pct(live), model_version=b.version,
+        model_version=b.version,
         reliable=not reasons and skill_ok and not worse_now, caveats=caveats,
     )

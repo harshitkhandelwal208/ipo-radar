@@ -65,7 +65,7 @@ def _record_frame(n: int = 40, **over) -> pd.DataFrame:
     r = pd.DataFrame({
         "open_y": y, "close_y": y, "p10": y - 5, "p50": y, "p90": y + 5, "p_pos": np.where(y > 0, 0.9, 0.1),
         "med_open": np.zeros(n), "med_close": np.zeros(n), "close_p50": y, "lin_open": np.full(n, np.nan),
-        "gmp_pct": np.full(n, np.nan), "base_pos": 0.5, "market": "IN_MAIN", "segment": "IN_MAIN", "stage": "close",
+        "base_pos": 0.5, "market": "IN_MAIN", "segment": "IN_MAIN", "stage": "close",
         "year": 2023,
     })
     for k, v in over.items():
@@ -80,17 +80,7 @@ def test_block_metrics_on_known_answers():
     assert out["pinball"]["0.5"] == pytest.approx(0.0)
     assert out["auc"] == pytest.approx(1.0)
     assert out["brier"] < out["brier_base"]
-    assert out["n_gmp"] == 0 and "mae_gmp" not in out
-
-
-def test_gmp_baseline_is_only_scored_where_a_reading_exists():
-    n = 30
-    gmp = np.where(np.arange(n) % 2 == 0, np.arange(n, dtype=float), np.nan)
-    r = _record_frame(n, gmp_pct=gmp, p50=np.zeros(n), p10=np.zeros(n), p90=np.zeros(n),
-                      open_y=np.arange(n, dtype=float))
-    out = metrics.block(r, np.random.default_rng(3))
-    assert out["n_gmp"] == n // 2
-    assert out["mae_gmp"] == pytest.approx(0.0)
+    assert "n_gmp" not in out and "mae_gmp" not in out
 
 
 def test_calibration_bins_cover_every_row_once():
@@ -123,9 +113,11 @@ def test_evaluate_writes_the_release_sections_from_saved_records(data, tmp_path,
     text = out.read_text(encoding="utf-8")
     for section in ("## Protocol", "## Release: 2022-2024 before and after", "## Headline: 2025-2026",
                     "## What this model can and cannot tell you", "## Per-stage skill flags", "## Experiments",
-                    "## GMP-bearing training rows", "## Data warnings", "## Selection blocks 2022-2024"):
+                    "## Data warnings", "## Selection blocks 2022-2024"):
         assert section in text, section
     assert "no longer a holdout" in text
+    assert "## GMP-bearing training rows" not in text
+    assert "mae gmp" not in text.lower()
     assert "No release comparison file was found" in text   # the temporary folder has no comparison yet
     assert set(result.verdicts) <= set(F.STAGES)
 
@@ -134,11 +126,6 @@ def test_evaluate_refuses_to_run_without_release_records(data, tmp_path, monkeyp
     monkeypatch.setattr(config, "MODELS", tmp_path)
     with pytest.raises(ValueError, match="release"):
         ev.evaluate(data, out_path=tmp_path / "r.md")
-
-
-def test_gmp_row_counts_are_split_by_segment_and_year(data):
-    counts = ev._gmp_counts(data)
-    assert "IN_MAIN" in counts and "GLOBAL" in counts
 
 
 def test_data_change_note_is_generated_with_and_without_the_old_snapshot(tmp_path):

@@ -19,7 +19,7 @@ export function Masthead({ now }: { now: Date }) {
         <p className="title-note">
           Live subscription
           <br />
-          Grey-market premium
+          Issue &amp; category demand
           <br />
           Listing-gain model
         </p>
@@ -27,13 +27,12 @@ export function Masthead({ now }: { now: Date }) {
 
       <div className="deck">
         <p>
-          Live Indian IPO subscription, grey-market premium and a listing-gain model. Mainboard and SME, one
-          screen.
+          Live Indian IPO subscription and a listing-gain model. Mainboard and SME, one screen.
         </p>
         <p className="deck-right">
           India / IN_MAIN + IN_SME
           <br />
-          Data: NSE · Chittorgarh · GMP
+          Data: NSE · Chittorgarh
         </p>
       </div>
     </header>

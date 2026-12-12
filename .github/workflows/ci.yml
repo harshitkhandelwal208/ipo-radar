@@ -1,0 +1,72 @@
+name: Offline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+
+      - name: Run pytest offline
+        env:
+          IPO_RADAR_CONFIG: ${{ runner.temp }}/ipo-radar-config
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+          NO_PROXY: ""
+          no_proxy: ""
+          PIP_NO_INDEX: "1"
+        run: |
+          mkdir -p "$IPO_RADAR_CONFIG"
+          .venv/bin/python -m pytest -q
+
+  gui-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Install GUI dependencies
+        working-directory: gui
+        run: npm ci
+
+      - name: Run GUI server tests offline
+        working-directory: gui
+        env:
+          npm_config_offline: "true"
+        run: node --test server/index.test.mjs
+
+      - name: Build GUI offline
+        working-directory: gui
+        env:
+          npm_config_offline: "true"
+        run: npm run build

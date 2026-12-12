@@ -1,5 +1,8 @@
 # India IPO data: sources, rules and coverage
 
+> [!NOTE]
+> **Task 03 GMP retirement:** Active builds (`src/ipo_radar/data/india.py`, `india_sources.py`) no longer download, validate, or ingest HuggingFace or Kaggle GMP files/columns. Provenance below documents historical source contents cleanly.
+
 Built by `src/ipo_radar/data/india.py` (+ `india_sources.py` for the Kaggle loaders). Output:
 `data/processed/india.parquet`, columns exactly `schema.ALL_COLS`. Run `python -m ipo_radar.data.india`.
 Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` and `tests/fixtures/india/kaggle/`).
@@ -8,7 +11,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 
 - **HuggingFace `sohomghosh/Indian_IPO_datasets`**: CC BY-NC-SA 4.0 (dataset README front matter). Personal,
   non-commercial use only. The output parquet is derived from it and carries the same restriction.
-  Its IPO sheets come from chittorgarh.com and its GMP files from investorgain.com.
+  Its IPO sheets come from chittorgarh.com (legacy GMP files from investorgain.com are retired and ignored).
 - **Kaggle sources used** (licence as shown in the catalog, `docs/data_sources/kaggle.md`):
   - `rohandeogaonkar/india-mainboard-ipos-20yr`: "other" (research and education; upstream terms apply). Chittorgarh-derived.
   - `karanammithul/ipo-data-india-2010-2025`: CC0-1.0.
@@ -16,7 +19,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
   - `warcoder/ipo-mainboard-and-sme-basic-details-india`: "other" (personal use only).
   - `thabresh/ipo-performance`: DbCL-1.0.
   - `balabaskar/indian-ipo-dataset-2010-2021`: CC0-1.0.
-  - `nikhilraj7700/ipo-watch-debuts-gmps-trajectories`: MIT (GMP source is ipowatch, per its README).
+  - `nikhilraj7700/ipo-watch-debuts-gmps-trajectories`: MIT (only total subscription, issue size, date, and issue price are used; GMP column ignored).
   - `rimarusama/ipo-pastissue-india-nse`: MIT.
   Personal analysis only. Do not redistribute the derived parquet.
 
@@ -26,7 +29,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 |---|---|---|
 | HF | `ipo_mainline_final_data_v18.xlsx` (sheet data_ordered) | IN_MAIN anchor rows, NSE listing prices, subscriptions (final total), HF-only fields |
 | HF | `SME_data_final_v11.xlsx` (sheet data_ordered) | IN_SME anchor rows, overall listing prices, last-day subscriptions |
-| HF | `GMP_data/GMP_Mainline_2019_2024YTD_Investorgrain_CLEAN.xlsx`, `GMP_data/GMP_SME_2019_2024YTD_Investorgrain_CLEAN_v2.xlsx` | gmp_last (linked to HF rows) |
+| HF | `GMP_data/GMP_Mainline_*.xlsx`, `GMP_data/GMP_SME_*.xlsx` | Retired in Task 03 (not downloaded or loaded) |
 | Kaggle rohan | `cg_issue.csv`, `cg_subs.csv`, `cg_listing.csv` (joined on cg_ipo_id) | Chittorgarh mainboard: issue amount, fresh capital, exchange, dates, categories (QIB, NII, sNII, bNII, retail, employee, shareholder, total), listing open/close |
 | Kaggle rohan | `finalipodata.csv` | lot size, offer price (linked by name and date, as source `rohan_main`) |
 | Kaggle karan | `Initial Public Offering (Updated).xlsx` | QIB, HNI (= NII), RII (= retail), total, issue size, offer price, listing date |
@@ -35,13 +38,12 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 | Kaggle warcoder | `IPO details 2007-2024(FEB).csv` | exchange, lot size, issue price and size. Market from the exchange label ("BSE SME" / "NSE SME" = IN_SME, else IN_MAIN). Only rows with a listing date can link |
 | Kaggle thabresh | `ipo.csv` (two header lines, positional) | QIB, HNI, RII, total, issue price, listing open and close |
 | Kaggle balabaskar | `ipo_2010_2021.csv` | QIB, HNI, RII, total, issue price, listing open and close |
-| Kaggle nikhil | `Mainline IPO GMP Performance.csv` | GMP (only if it validates against HF, see below), total subscription, issue price |
+| Kaggle nikhil | `Mainline IPO GMP Performance.csv` | total subscription, issue price (GMP column ignored as of Task 03) |
 | Kaggle rimarusama | `IPO-PastIssue-05-May-2025.csv` | market (EQ = IN_MAIN, SME = IN_SME), dates, issue price |
 
 ## Not used, and why
 
-- `chetanjadhav2324` GMP: rejected in the catalog (non-null for all rows, zeros, undocumented). Not loaded.
-- `rohandeogaonkar` GMP (`cg_gmp.csv`, GMP column): not used, per the instruction that GMP comes from HF and nikhilraj7700 only.
+- All HF (`GMP_data/*`) and Kaggle (`nikhilraj7700` GMP column, `chetanjadhav2324`, `rohandeogaonkar` `cg_gmp.csv`) GMP inputs: retired end-to-end in Task 03.
 - `rohandeogaonkar` `ipo_outcomes.csv` and the 6/12/24-month returns: future information, never a feature.
 - `karanammithul` and `amansingh2116` "List Price" (and karan "Listing Gain", which equals List Price / Offer - 1 exactly): not used.
   Tested against the listing-day fields, the agreement is: karan List Price vs HF NSE open 57% (262 pairs),

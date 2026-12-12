@@ -2,8 +2,8 @@
 
 Sources
 - HF `sohomghosh/Indian_IPO_datasets` (licence CC BY-NC-SA 4.0, personal non-commercial use only). Its IPO
-  sheets come from chittorgarh.com and its GMP files from investorgain.com. Files were downloaded once into
-  data/raw/hf_indian_ipo/. Nothing is scraped here.
+  sheets come from chittorgarh.com. Files were downloaded once into data/raw/hf_indian_ipo/. Nothing is scraped here.
+  Historical GMP files in local private downloads are not ingested or downloaded.
 - Kaggle datasets listed in docs/data_sources/kaggle.md, read by india_sources.py from data/raw/kaggle/.
 
 Linking records (one record per source row) into IPOs
@@ -15,7 +15,7 @@ Linking records (one record per source row) into IPOs
 
 Resolving fields of one IPO
   - Values from all linked records are compared pairwise. Subscriptions agree within 1% (relative),
-    prices and issue amounts and GMP within 0.5% (relative), fresh-issue share within 0.5 percentage
+    prices and issue amounts within 0.5% (relative), fresh-issue share within 0.5 percentage
     points, and dates, lot size, exchange and market must be equal.
   - If every pair agrees, the value from the highest-priority source is used (HF first).
   - If any pair disagrees, the field is NaN. Nothing is picked silently. Counts go to the stats.
@@ -24,17 +24,12 @@ Resolving fields of one IPO
   Targets (list_*_gain_pct) are computed from resolved listing prices and the resolved issue price.
   The karanammithul/amansingh2116 "List Price" column is not used: it matches no listing-day field.
 
-GMP
-  The HF GMP (investorgain tracker) is always used. nikhilraj7700 GMP is used only if it agrees with HF on
-  at least GMP_MIN_AGREEMENT of their overlap (see _validate_nikhil). Otherwise it is dropped. The tracker
-  gives one reading per IPO with no timestamp: it is gmp_last, and gmp_open stays NaN.
-
 Universe
   Listing date within [START, as_of]. Rows with no listing date, an unknown market, or a listing date after
   as_of are excluded and counted. Upcoming IPOs are not history, so they are excluded.
 
 Other rules
-  - HF subscription, GMP and target rules are unchanged from the first build. SME category values at close
+  - HF subscription and target rules are unchanged from the first build. SME category values at close
     are the last day with a total. Mainline category values at close come only from Kaggle.
   - Subscription cells above MAX_MULTIPLE are share counts and become NaN.
   - A listing-day bar whose open or close lies outside its high-low range has its high and low targets blanked.
@@ -64,15 +59,12 @@ KAGGLE_DIR = config.RAW / "kaggle"
 OUT_PARQUET = config.PROCESSED / "india.parquet"
 MAIN_FILE = "ipo_mainline_final_data_v18.xlsx"
 SME_FILE = "SME_data_final_v11.xlsx"
-GMP_MAIN_FILE = "GMP_data/GMP_Mainline_2019_2024YTD_Investorgrain_CLEAN.xlsx"
-GMP_SME_FILE = "GMP_data/GMP_SME_2019_2024YTD_Investorgrain_CLEAN_v2.xlsx"
 MAX_MULTIPLE = 10_000.0          # above this a subscription cell is a share count, not a multiple
 N_DAYS = 11                      # SME sheet has up to 11 subscription days
 START = pd.Timestamp("2009-01-01")   # HF history starts 2009; earlier Kaggle rows are not used
-GMP_MIN_AGREEMENT = 0.95         # nikhilraj7700 GMP must agree with HF on this share of the overlap
 
 REL_TOL = {"issue_price": 0.005, "issue_cr": 0.005, "px_open": 0.005, "px_high": 0.005, "px_low": 0.005,
-           "px_close": 0.005, "gmp": 0.005}
+           "px_close": 0.005}
 SUB_FIELDS = ["sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail", "sub_employee", "sub_shareholder",
               "sub_total"]
 REL_TOL.update({f: 0.01 for f in SUB_FIELDS})
@@ -81,7 +73,7 @@ EXACT_FIELDS = ["listing", "open_dt", "close_dt", "exchange", "lot", "market"]
 RESOLVED = list(REL_TOL) + list(ABS_TOL) + EXACT_FIELDS
 HF_ONLY = ["company", "sector", "price_low", "price_high", "ofs_pct", "pat_margin_pct", "is_loss_making",
            "ipo_id"] + SUB_DAY_COLS
-EXTRA = HF_ONLY + ["gmp_hf"]
+EXTRA = HF_ONLY
 RANK = {"hf": 0, "rohan": 1, "rohan_main": 2, "aman": 3, "aman_sme": 4, "karan": 5, "warcoder": 6,
         "thabresh": 7, "balabaskar": 8, "rimarusama": 9, "nikhil": 10}
 REQUIRED_MAIN = ["mapping_key", "Company Name", "Issuer Company", "NSE_symbol", "Open Date", "Close Date",
@@ -91,7 +83,6 @@ REQUIRED_MAIN = ["mapping_key", "Company Name", "Issuer Company", "NSE_symbol", 
 REQUIRED_SME = ["mapping_key", "Company Name", "Issuer Company", "NSE_symbol", "Listing Date", "Close Date",
                 "Final_Issue_Price", "Price Band", "Total Issue Size", "Open", "High", "Low", "Last_Trade",
                 "Fresh Issue", "Offer for Sale", "Sector", "day_1_date"]
-REQUIRED_GMP = ["IPO", "Listing Date", "Subscription", "GMP"]
 
 
 # ---- HF parsing helpers ---------------------------------------------------------------------------
@@ -174,69 +165,14 @@ def _value_on_day(day: dict[tuple[int, str], pd.Series], cat: str, day_no: pd.Se
     return out
 
 
-def _gmp_symbol(text: object) -> str:
-    return KS.gmp_symbol(text)
-
-
-def _join_gmp(hf_names: list[set[str]], hf_symbol: list[str], hf_listing: pd.Series,
-              gmp: pd.DataFrame) -> dict[int, int]:
-    """{gmp_row_position: hf_row_position} for 1:1 matches (listing date within 1 day, name or symbol)."""
-    gmp_names = gmp["IPO"].map(lambda s: KS.name_key(re.sub(r"\s*\(.*?\)\s*", " ", str(s))))
-    gmp_sym = gmp["IPO"].map(_gmp_symbol)
-    gmp_listing = pd.to_datetime(gmp["Listing Date"], format="%d-%b-%Y", errors="coerce")
-    by_date: dict[pd.Timestamp, list[int]] = {}
-    for hi, d in enumerate(hf_listing):
-        if pd.notna(d):
-            by_date.setdefault(d, []).append(hi)
-    cand: list[tuple[int, int]] = []
-    for gi in range(len(gmp)):
-        gd = gmp_listing.iloc[gi]
-        if pd.isna(gd):
-            continue
-        for offset in (-1, 0, 1):
-            for hi in by_date.get(gd + pd.Timedelta(days=offset), []):
-                name_ok = gmp_names.iloc[gi] != "" and gmp_names.iloc[gi] in hf_names[hi]
-                sym_ok = gmp_sym.iloc[gi] != "" and gmp_sym.iloc[gi] == hf_symbol[hi]
-                if name_ok or sym_ok:
-                    cand.append((gi, hi))
-    gi_count: dict[int, int] = {}
-    hi_count: dict[int, int] = {}
-    for gi, hi in cand:
-        gi_count[gi] = gi_count.get(gi, 0) + 1
-        hi_count[hi] = hi_count.get(hi, 0) + 1
-    return {gi: hi for gi, hi in cand if gi_count[gi] == 1 and hi_count[hi] == 1}
-
-
-def _hf_gmp(df: pd.DataFrame, gmp: pd.DataFrame, stats: dict[str, int]) -> pd.Series:
-    """HF GMP (INR) per HF row via the join rules in the module docstring."""
-    hf_names = []
-    for i in range(len(df)):
-        names = {KS.name_key(df["Company Name"].iloc[i]),
-                 KS.name_key(str(df["Issuer Company"].iloc[i]).replace(" IPO", ""))}
-        hf_names.append(names - {""})
-    hf_sym = df["NSE_symbol"].fillna("").astype("string").str.upper().str.strip().tolist()
-    matched = _join_gmp(hf_names, hf_sym, _date(df["Listing Date"]), gmp)
-    out = pd.Series(np.nan, index=df.index, dtype="float64")
-    value = KS.num(gmp["GMP"])
-    for gi, hi in matched.items():
-        out.iloc[hi] = value.iloc[gi]
-    stats["hf_gmp_rows"] = len(gmp)
-    stats["hf_gmp_matched"] = len(matched)
-    return out
-
-
 def _hf_records(raw: Path, market: str, stats: dict[str, int]) -> pd.DataFrame:
     """HF rows of one market as canonical records plus the HF-only extras."""
     if market == "IN_MAIN":
         df = _read(raw / MAIN_FILE, "data_ordered")
         _check(df, REQUIRED_MAIN, MAIN_FILE)
-        gmp_file = GMP_MAIN_FILE
     else:
         df = _read(raw / SME_FILE, "data_ordered")
         _check(df, REQUIRED_SME, SME_FILE)
-        gmp_file = GMP_SME_FILE
-    gmp = _read(raw / gmp_file)
-    _check(gmp, REQUIRED_GMP, gmp_file)
     fname = MAIN_FILE if market == "IN_MAIN" else SME_FILE
 
     rec = pd.DataFrame(index=df.index, columns=KS.CANON + EXTRA, dtype="object")
@@ -298,8 +234,6 @@ def _hf_records(raw: Path, market: str, stats: dict[str, int]) -> pd.DataFrame:
         px = {"px_open": "Open", "px_high": "High", "px_low": "Low", "px_close": "Last_Trade"}
         for k, col in px.items():
             rec[k] = KS.price(df[col])
-    rec["gmp_hf"] = _hf_gmp(df, gmp, stats)
-    rec["gmp"] = rec["gmp_hf"]
     rec["ipo_id"] = market + ":" + df["mapping_key"].astype("Int64").astype("string")
     return rec
 
@@ -405,28 +339,6 @@ def _resolve_value(field: str, vals: list[tuple[str, object]], stats: dict[str, 
     return None
 
 
-def _validate_nikhil(rec: pd.DataFrame, ent: np.ndarray, stats: dict[str, int]) -> bool:
-    """True when nikhilraj7700 GMP agrees with HF GMP on enough of their overlap to be used."""
-    src = rec["src"].to_numpy(object)
-    gmp = rec["gmp"].to_numpy(object)
-    pairs = 0
-    agree = 0
-    by_ent: dict[int, list[int]] = {}
-    for i, e in enumerate(ent):
-        by_ent.setdefault(int(e), []).append(i)
-    for members in by_ent.values():
-        hf = [i for i in members if src[i] == "hf" and not _isnull(gmp[i])]
-        nk = [i for i in members if src[i] == "nikhil" and not _isnull(gmp[i])]
-        for a in hf:
-            for b in nk:
-                pairs += 1
-                agree += _agree("gmp", gmp[a], gmp[b])
-    rate = agree / pairs if pairs else 0.0
-    stats["nikhil_gmp_overlap"] = pairs
-    stats["nikhil_gmp_agreement_pct"] = round(rate * 100, 1)
-    return pairs > 0 and rate >= GMP_MIN_AGREEMENT
-
-
 def _drop_exact_duplicates(kg: pd.DataFrame, stats: dict[str, int]) -> pd.DataFrame:
     """Repeated rows within one Kaggle source (amansingh2116 repeats IPOs across scraped pages) are dropped.
     Only rows identical in every canonical value count as repeats; same-name rows that differ are kept."""
@@ -441,7 +353,7 @@ def _entity_frame(rec: pd.DataFrame, ent: np.ndarray, as_of: date, stats: dict[s
     """One row per IPO with resolved fields, before the target and range checks."""
     src = rec["src"].tolist()
     rank = [RANK[s] for s in src]
-    col = {f: rec[f].tolist() for f in set(RESOLVED + HF_ONLY + ["gmp_hf", "name", "sym", "ipo_id", "url"])
+    col = {f: rec[f].tolist() for f in set(RESOLVED + HF_ONLY + ["name", "sym", "ipo_id", "url"])
            if f in rec.columns}
     groups: dict[int, list[int]] = {}
     for i, e in enumerate(ent):
@@ -456,7 +368,7 @@ def _entity_frame(rec: pd.DataFrame, ent: np.ndarray, as_of: date, stats: dict[s
             if f in col and f != "market":
                 row[f] = _resolve_value(f, [(src[i], col[f][i]) for i in members], fstats)
         row["market"] = _resolve_value("market", [(src[i], col["market"][i]) for i in members], fstats)
-        for f in HF_ONLY + ["gmp_hf"]:
+        for f in HF_ONLY:
             row[f] = col[f][hf[0]] if hf and f in col else None
         row["name"] = col["name"][members[0]]
         row["sym"] = next((col["sym"][i] for i in members if col["sym"][i]), "")
@@ -535,8 +447,6 @@ def _finalize(frame: pd.DataFrame) -> pd.DataFrame:
     out["is_loss_making"] = frame["is_loss_making"]
     for c in SUB_FIELDS + SUB_DAY_COLS:
         out[c] = frame[c]
-    out["gmp_last"] = frame["gmp"]
-    out["gmp_pct_last"] = (frame["gmp"] / frame["issue_price"] * 100).where(frame["gmp"].notna())
     for c in ("list_open_gain_pct", "list_high_gain_pct", "list_low_gain_pct", "list_close_gain_pct"):
         out[c] = frame[c]
     for c in CONTEXT_COLS:
@@ -571,14 +481,7 @@ def build_india(raw_dir: Path = RAW_DIR, kaggle_dir: Path | None = KAGGLE_DIR, a
             kg[c] = np.nan
         recs.append(kg)
     rec = pd.concat(recs, ignore_index=True)
-    nik = rec["src"] == "nikhil"
     ent_all = _link(rec)
-    if kaggle_dir is not None and nik.any():
-        if not _validate_nikhil(rec, ent_all, stats):
-            rec.loc[nik, "gmp"] = np.nan
-            stats["nikhil_gmp_used"] = 0
-        else:
-            stats["nikhil_gmp_used"] = 1
     frame = _entity_frame(rec, ent_all, as_of, stats)
     frame = _universe(frame, as_of, stats)
     _targets(frame, stats)
@@ -610,7 +513,7 @@ def download(dest: Path = RAW_DIR) -> Path:
     try:
         from huggingface_hub import snapshot_download  # dev extra; imported here so tests never need it
         snapshot_download(repo_id=HF_REPO, repo_type="dataset", local_dir=str(dest),
-                          allow_patterns=[MAIN_FILE, SME_FILE, GMP_MAIN_FILE, GMP_SME_FILE, "README.md"])
+                          allow_patterns=[MAIN_FILE, SME_FILE, "README.md"])
     except Exception as exc:  # network, DNS, HTTP status, timeout, or a missing package
         raise SourceError(f"download from huggingface.co/datasets/{HF_REPO} failed: {exc}") from exc
     return dest

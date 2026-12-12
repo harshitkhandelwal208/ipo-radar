@@ -1,7 +1,7 @@
 """Single source of truth for the data contract. Every module imports column names from here.
 
 Rule for all code: a value that is not known is None / NaN. Never fill a guess. Never convert a missing
-subscription or GMP figure to 0. Each live value carries the source it came from and when it was fetched.
+subscription figure to 0. Each live value carries the source it came from and when it was fetched.
 """
 from __future__ import annotations
 
@@ -31,14 +31,13 @@ ISSUE_COLS = [
 SUB_COLS = ["sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail", "sub_employee", "sub_shareholder", "sub_total"]
 # Day-wise subscription snapshots (end of issue day N; index starts at 1). Only the total and the big three.
 SUB_DAY_COLS = [f"{c}_d{d}" for d in (1, 2, 3) for c in ("sub_qib", "sub_nii", "sub_retail", "sub_total")]
-GMP_COLS = ["gmp_open", "gmp_last", "gmp_pct_open", "gmp_pct_last"]  # INR amount and % of issue price. India only.
 # Targets (percent vs issue price). Listing day = first trading day.
 TARGET_COLS = ["list_open_gain_pct", "list_high_gain_pct", "list_low_gain_pct", "list_close_gain_pct"]
 CONTEXT_COLS = [  # market regime, filled by data.context (from index series; as of the day BEFORE open_date)
     "idx_ret_5d", "idx_ret_20d", "idx_vol_20d", "vix_level", "idx_ret_issue_window",
 ]
 META_COLS = ["source", "source_url", "n_missing_core"]
-ALL_COLS = (ID_COLS + DATE_COLS + ISSUE_COLS + SUB_COLS + SUB_DAY_COLS + GMP_COLS + TARGET_COLS
+ALL_COLS = (ID_COLS + DATE_COLS + ISSUE_COLS + SUB_COLS + SUB_DAY_COLS + TARGET_COLS
             + CONTEXT_COLS + META_COLS)
 
 # ---- live objects ---------------------------------------------------------------------------------
@@ -49,6 +48,8 @@ class Sourced:
     source: str = ""
     fetched_at: datetime | None = None
     note: str = ""
+    source_timestamp: datetime | None = field(default=None, kw_only=True)
+    unit: str = field(default="", kw_only=True)
 
 
 @dataclass
@@ -57,6 +58,8 @@ class LiveIPO:
     market: str                      # one of MARKETS
     company: str
     symbol: str = ""
+    exchange: str = field(default="", kw_only=True)
+    exchange_id: str = field(default="", kw_only=True)
     status: str = "unknown"          # upcoming | open | closed | allotment | listing_today | listed
     open_date: date | None = None
     close_date: date | None = None
@@ -72,10 +75,8 @@ class LiveIPO:
     sub: dict[str, Sourced] = field(default_factory=dict)       # keys from SUB_COLS
     sub_by_day: dict[int, dict[str, float]] = field(default_factory=dict)
     sub_by_day_source: str = ""  # where sub_by_day came from: 'chittorgarh', 'own snapshot', or both joined
-    gmp: dict[str, Sourced] = field(default_factory=dict)       # keys: 'gmp' (INR), 'gmp_pct', plus one per source
-    gmp_history: list[tuple[datetime, float, str]] = field(default_factory=list)  # (when, gmp INR, source)
     listing: dict[str, float] = field(default_factory=dict)     # once listed: open/high/low/close price
-    warnings: list[str] = field(default_factory=list)           # e.g. "GMP sources disagree: 40 vs 70"
+    warnings: list[str] = field(default_factory=list)           # e.g. "price_high disagree: nse 100 vs chittorgarh 105"
     sources: list[str] = field(default_factory=list)
 
 
@@ -90,7 +91,6 @@ class Prediction:
     p_positive_open: float           # calibrated probability that listing open > issue price
     close_gain_pct_p50: float | None
     drivers: list[tuple[str, float]] # (feature, contribution in pct points), top 6
-    baseline_gmp_pct: float | None   # what "just trust the GMP" would say
     model_version: str
     reliable: bool                   # False when the inputs fall outside what the model saw in training
     caveats: list[str]

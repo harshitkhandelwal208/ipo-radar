@@ -379,6 +379,7 @@ def main():
         from ipo_radar.model import train, tune
 
         df = pd.read_parquet(base / "ipos.parquet")
+        df = df.drop(columns=[c for c in df.columns if "gmp" in c.lower()], errors="ignore")
         indices = pd.read_parquet(base / "indices.parquet")
         log.info("run %s: %d IPO rows, %d index rows", RUN_ID, len(df), len(indices))
         best, trials = tune.search(df, n_trials=PROFILE["n_trials"], seed=PROFILE["seed"],
@@ -654,8 +655,10 @@ def bundle_predictions(loaded: Any, sample: pd.DataFrame) -> list[float]:
     """
     bundle_mod = importlib.import_module("ipo_radar.model.bundle")
     features = importlib.import_module("ipo_radar.model.features")
+    predict = importlib.import_module("ipo_radar.model.predict")
     if not isinstance(loaded, bundle_mod.Bundle):
         raise TypeError(f"the file holds a {type(loaded).__name__}, not a model Bundle")
+    predict.validate_bundle(loaded, label="kaggle bundle")
     expanded = features.asof_expand(sample)
     values: list[float] = []
     for stage, models in loaded.stages.items():

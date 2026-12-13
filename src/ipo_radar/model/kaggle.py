@@ -46,6 +46,12 @@ def run_train(quick: bool = False, wait: bool = True, poll_s: float = 30, timeou
     for path in (ipos, indices):
         if not path.is_file():
             raise job.KaggleJobError(f"{path} is missing: build the data first (`ipo data build`)")
+    from ipo_radar.data import label_audit as LA
+
+    try:
+        LA.validate_training_parquet(ipos)
+    except LA.TrainingInputError as exc:
+        raise job.KaggleJobError(str(exc)) from exc
     run_id = time.strftime("%Y%m%d-%H%M%S")
     run_dir = config.MODELS / f"kaggle-{run_id}"
     profile = job.run_profile(quick, timeout_min)

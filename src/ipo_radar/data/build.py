@@ -207,6 +207,8 @@ def _finalize_audit_outputs(
     extra_meta: dict[str, dict[str, object]],
     upstream_quarantine: pd.DataFrame,
     sec_excluded: int,
+    *,
+    raw_inputs_available: bool | None = None,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
     statuses: list[str] = []
     reasons: list[str] = []
@@ -310,13 +312,14 @@ def _finalize_audit_outputs(
     )
 
     dups = int(report.dropped.get("duplicate ipo_id (less filled row)", 0))
+    eff_raw = bool(extra_meta or status_map) if raw_inputs_available is None else bool(raw_inputs_available)
     audit_summary = LA.aggregate_label_audit(
         audit_df,
         before_open=before_open,
         after_open=df["list_open_gain_pct"],
         duplicates_dropped=dups,
         secondary_exchange_excluded=sec_excluded,
-        raw_inputs_available=bool(extra_meta or status_map),
+        raw_inputs_available=eff_raw,
         candidate_open=pd.Series(cand_gains, index=df.index, dtype="float64"),
         sensitivity_df=df[["market", "list_open_gain_pct"]],
         notes=report.notes,
@@ -330,6 +333,7 @@ def build_frame(
     *,
     label_audit: pd.DataFrame | None = None,
     quarantine: pd.DataFrame | None = None,
+    raw_inputs_available: bool | None = None,
 ) -> tuple[pd.DataFrame, BuildReport]:
     """Pure merge: conform, drop, sanity-check, audit labels, add context."""
     report = BuildReport()
@@ -385,6 +389,7 @@ def build_frame(
     out = df[ALL_COLS].reset_index(drop=True)
     report.label_audit, report.quarantine = _finalize_audit_outputs(
         out, before_open, before_issue, report, status_map, extra_meta, upstream_q, sec_excluded,
+        raw_inputs_available=raw_inputs_available,
     )
     return out, report
 
@@ -476,12 +481,21 @@ def build_all(processed: Path | None = None) -> Path:
 
     df, report = build_frame(frames, indices, label_audit=label_audit_df, quarantine=quarantine_df)
     out = root / "ipos.parquet"
-    _atomic_write(out, lambda p: df.to_parquet(p, index=False))
+    audited_out = root / LA.AUDITED_IPOS_FILENAME
+    _atomic_write(root / "label_quarantine.parquet", lambda p: report.quarantine.to_parquet(p, index=False))
+    LA.write_audited_training_parquet(
+        df,
+        audited_out,
+        audit_summary=report.label_audit,
+        quarantine_df=report.quarantine,
+        raw_inputs_available=bool(report.label_audit.get("policy", {}).get("raw_inputs_available")),
+        manifest_path=root / LA.DATASET_MANIFEST_FILENAME,
+        also_write_paths=(out,),
+    )
     text = coverage_markdown(df, report, datetime.now(timezone.utc))
     _atomic_write(root / "COVERAGE.md", lambda p: p.write_text(text, encoding="utf-8"))
     _atomic_write(root / "label_audit.json", lambda p: p.write_text(json.dumps(report.label_audit, indent=2), encoding="utf-8"))
     _atomic_write(root / "LABEL_AUDIT.md", lambda p: p.write_text(LA.render_label_audit_markdown(report.label_audit), encoding="utf-8"))
-    _atomic_write(root / "label_quarantine.parquet", lambda p: report.quarantine.to_parquet(p, index=False))
     return out
 
 

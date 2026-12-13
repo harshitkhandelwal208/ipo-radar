@@ -27,6 +27,7 @@ def live_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_CACHE", tmp_path / "cache")
     monkeypatch.setattr(config, "STATE_DB", tmp_path / "state.sqlite")
     monkeypatch.setattr(_http, "MIN_INTERVAL_S", 0.0)
+    monkeypatch.setattr(_http, "RETRY_BACKOFF_S", 0.0)
     _http._last_request.clear()
     yield
 

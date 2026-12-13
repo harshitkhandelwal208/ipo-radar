@@ -54,7 +54,17 @@ export function Ticker({ dashboard, now }: { dashboard: Dashboard | null; now: n
           {listingToday ? String(listingToday).padStart(2, "0") : dashboard ? ageShort(dashboard.fetched_at, now) : "—"}
         </strong>
         <span className="tick-detail">
-          {dashboard ? `${istTime(dashboard.fetched_at)} · ${dashboard.mode === "refresh" ? "just fetched" : dashboard.mode === "snapshot" ? "saved snapshot" : "cache"}` : "No feed"}
+          {dashboard
+            ? `${istTime(dashboard.fetched_at)} · ${
+                dashboard.cache?.stale || dashboard.mode === "stale_fallback"
+                  ? "stale fallback"
+                  : dashboard.mode === "refresh"
+                    ? "just fetched"
+                    : dashboard.mode === "snapshot"
+                      ? "saved snapshot"
+                      : "cache"
+              }`
+            : "No feed"}
         </span>
       </div>
     </section>

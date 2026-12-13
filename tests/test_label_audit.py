@@ -307,3 +307,100 @@ def test_disputed_rows_stay_out_of_primary_training_and_unresolved_is_honest(tmp
     assert audit["summary_before_after"]["status_counts"][LA.STATUS_UNRESOLVED] == 1
     assert audit["summary_before_after"]["status_counts"][LA.STATUS_PLACEHOLDER_ZERO] == 1
     assert len(q_df) == 2
+
+
+def test_materialize_audited_dataset_and_reject_unaudited_or_disputed_inputs(tmp_path, monkeypatch):
+    from ipo_radar import config
+    from ipo_radar.model import evaluate as model_eval
+    from ipo_radar.model import experiments as model_exp
+    from ipo_radar.model import kaggle as model_kaggle
+    from ipo_radar.model import search as model_search
+    from ipo_radar.model import tune as model_tune
+    from model_synth import make_indices
+
+    # 1. Build synthetic source table with legacy GMP column, placeholder zero, and valid rows (arbitrary row count).
+    base = make_ipos(n_per_year=25, years=range(2020, 2026), seed=19)
+    base["gmp_last"] = 12.0
+    base.loc[base.index[0], "market"] = "US"
+    base.loc[base.index[0], "source"] = "kaggle:thedevastator"
+    base.loc[base.index[0], "list_open_gain_pct"] = 0.0  # suspected placeholder zero
+    src_path = tmp_path / "raw_processed" / "ipos.parquet"
+    src_path.parent.mkdir(parents=True)
+    base.to_parquet(src_path, index=False)
+    orig_bytes = src_path.read_bytes()
+
+    # 2. Unaudited Parquet and GMP-containing DataFrame are rejected across train/eval/search/Kaggle.
+    monkeypatch.setattr(config, "IPOS_PARQUET", src_path)
+    monkeypatch.setattr(config, "INDICES_PARQUET", tmp_path / "raw_processed" / "indices.parquet")
+    make_indices().to_parquet(config.INDICES_PARQUET, index=False)
+    monkeypatch.setattr(config, "MODELS", tmp_path / "models")
+
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        LA.load_training_parquet(src_path)
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        model_train.train(base, out_dir=tmp_path / "m_bad", quick=True)
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        model_tune.search(base, n_trials=1, seed=1)
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        model_search.search(base, n_trials=1, seed=1)
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        model_exp.run(base, quick=True, out=tmp_path / "exp.json")
+    with pytest.raises(LA.TrainingInputError, match="retired GMP"):
+        model_eval.evaluate(base, out_path=tmp_path / "rep.md")
+    with pytest.raises(Exception, match="retired GMP"):
+        model_kaggle.run_train(dry_run=True)
+
+    # Parquet without audit metadata (even without GMP columns) is rejected as unaudited.
+    no_meta = tmp_path / "no_meta.parquet"
+    make_ipos(n_per_year=25, years=range(2020, 2025), seed=3).to_parquet(no_meta, index=False)
+    with pytest.raises(LA.TrainingInputError, match="unaudited"):
+        LA.load_training_parquet(no_meta)
+
+    # 3. Materialize versioned audited dataset; original src_path stays untouched; placeholder excluded.
+    out_dir = tmp_path / "audited"
+    manifest = LA.materialize_audited_dataset(src_path, out_dir, raw_india_available=False)
+    assert src_path.read_bytes() == orig_bytes
+    audited_pq = out_dir / LA.AUDITED_IPOS_FILENAME
+    assert audited_pq.is_file()
+    assert manifest["audit_policy_version"] == LA.AUDIT_POLICY_VERSION
+    assert manifest["dataset_schema_version"] == LA.DATASET_SCHEMA_VERSION
+    assert manifest["row_count"] == len(base)
+
+    loaded = LA.load_training_parquet(audited_pq)
+    assert "gmp_last" not in loaded.columns
+    assert np.isnan(loaded.set_index("ipo_id").loc[base.loc[base.index[0], "ipo_id"], "list_open_gain_pct"])
+
+    # Local train/tune/eval succeed on the consistent audited Parquet without hardcoded row-count assumptions.
+    monkeypatch.setattr(config, "IPOS_PARQUET", audited_pq)
+    rep = model_train.train(out_dir=config.MODELS, quick=True)
+    assert rep.n_rows == len(base)
+    eval_res = model_eval.evaluate(out_path=tmp_path / "MODEL_REPORT.md")
+    assert eval_res.data_hash == manifest["data_hash"]
+
+    # 4. Disputed / quarantined labels injected with non-null list_open_gain_pct are rejected before training.
+    disputed_df = loaded.copy()
+    disputed_df["_open_label_status"] = LA.STATUS_VALID_NONZERO
+    disputed_df.loc[disputed_df.index[1], "_open_label_status"] = LA.STATUS_DISPUTED
+    disputed_df.loc[disputed_df.index[1], "list_open_gain_pct"] = 42.0
+    with pytest.raises(LA.TrainingInputError, match="disputed/placeholder/unresolved"):
+        model_train.train(disputed_df, out_dir=tmp_path / "m_disp", quick=True)
+    with pytest.raises(LA.TrainingInputError, match="disputed/placeholder/unresolved"):
+        model_tune.search(disputed_df, n_trials=1, seed=1)
+
+    # 5. Verified genuine flat zeros survive write_audited_training_parquet (never blindly blanked to NaN).
+    india_res = I.build_india_with_audit(FIX, FIXK, as_of=AS_OF)
+    synth_clean = make_ipos(n_per_year=25, years=range(2020, 2025), seed=9)
+    combined = pd.concat([india_res.frame, synth_clean], ignore_index=True)
+    verified_dir = tmp_path / "verified_out"
+    v_manifest = LA.write_audited_training_parquet(
+        combined,
+        verified_dir / LA.AUDITED_IPOS_FILENAME,
+        quarantine_df=india_res.quarantine,
+        raw_inputs_available=True,
+        manifest_path=verified_dir / LA.DATASET_MANIFEST_FILENAME,
+    )
+    assert v_manifest["verified_flat_count"] >= 3
+    v_loaded = LA.load_training_parquet(verified_dir / LA.AUDITED_IPOS_FILENAME)
+    v_by_id = v_loaded.set_index("ipo_id")
+    assert v_by_id.loc["IN_MAIN:433", "list_open_gain_pct"] == 0.0
+    assert np.isnan(v_by_id.loc["IN_MAIN:356", "list_open_gain_pct"])

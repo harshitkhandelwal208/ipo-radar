@@ -12,7 +12,7 @@ import numpy as np
 from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.isotonic import IsotonicRegression
 
-from ipo_radar.model.features import Vocab
+from ipo_radar.model.features import FEATURE_SCHEMA_VERSION, Vocab
 
 BUNDLE_CONTRACT_VERSION = 2
 
@@ -79,6 +79,7 @@ class Bundle:
     params: dict = field(default_factory=dict)                       # LightGBM overrides the bundle was trained with
     protocol: str = ""
     contract_version: int = BUNDLE_CONTRACT_VERSION
+    feature_schema_version: str = FEATURE_SCHEMA_VERSION
 
     def set_models(self, name: str | None) -> dict[str, StageModels]:
         """Stage models of a named set; the pooled set when the name is missing or not trained."""

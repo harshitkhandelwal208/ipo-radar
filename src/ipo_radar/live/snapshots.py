@@ -243,7 +243,13 @@ def migrate_connection(conn: sqlite3.Connection) -> int:
 def _connect(db_path: Path, *, apply_migrations: bool = True) -> sqlite3.Connection:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not db_path.exists()
     conn = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+    if is_new and os.name == "posix":
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     if apply_migrations:
@@ -826,3 +832,154 @@ def export_parquet(
         row_count=len(events),
         manifest=manifest,
     )
+
+
+def check_collection_readiness(
+    *,
+    db_path: Path | None = None,
+    backup_dir: Path | None = None,
+    ipos_path: Path | None = None,
+) -> dict[str, Any]:
+    """Offline dry-run readiness check for prospective v2 snapshot collection.
+
+    Makes zero network requests, writes no observations to the live DB, and verifies DB schema/integrity,
+    backup restore/migration in a temporary DB, permitted rate-limit settings, and audited training inputs.
+    """
+    import tempfile
+
+    from ipo_radar.data import label_audit as LA
+    from ipo_radar.live import _http
+
+    target_db = Path(db_path or config.STATE_DB)
+    bak_root = Path(backup_dir or (config.CONFIG_DIR / "backups"))
+    training_path = Path(ipos_path or config.IPOS_PARQUET)
+    checks: list[dict[str, Any]] = []
+    snapshot_stats: dict[str, Any] = {}
+    training_meta: dict[str, Any] = {}
+
+    # 1. Live snapshot DB state
+    if not target_db.exists():
+        checks.append({"name": "snapshot_db", "ok": False, "detail": "state.sqlite does not exist yet"})
+    else:
+        try:
+            with closing(sqlite3.connect(f"file:{target_db}?mode=ro", uri=True)) as conn:
+                integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                ver = _current_version(conn)
+                has_cov = _table_exists(conn, COVERAGE_TABLE)
+                has_mig = _table_exists(conn, MIGRATIONS_TABLE)
+                total_rows = conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0] if _table_exists(conn, TABLE) else 0
+                prov_counts = (
+                    dict(conn.execute(f"SELECT timestamp_provenance, COUNT(*) FROM {TABLE} GROUP BY timestamp_provenance").fetchall())
+                    if ver >= 2 and _table_exists(conn, TABLE)
+                    else {}
+                )
+                cov_rows = conn.execute(f"SELECT COUNT(*) FROM {COVERAGE_TABLE}").fetchone()[0] if has_cov else 0
+            ok = integrity == "ok" and ver == SCHEMA_VERSION and has_cov and has_mig
+            snapshot_stats = {
+                "schema_version": ver,
+                "integrity_check": integrity,
+                "snapshot_rows": int(total_rows),
+                "provenance_counts": prov_counts,
+                "coverage_rows": int(cov_rows),
+            }
+            checks.append({
+                "name": "snapshot_db",
+                "ok": ok,
+                "detail": f"schema v{ver}, integrity={integrity}, rows={total_rows}, coverage_rows={cov_rows}",
+            })
+        except sqlite3.Error as exc:
+            checks.append({"name": "snapshot_db", "ok": False, "detail": f"sqlite error: {exc}"})
+
+    # 2. Backup integrity and temporary restore + migration check
+    backups = sorted(bak_root.glob("state.sqlite.*.bak")) if bak_root.is_dir() else []
+    if not backups:
+        checks.append({"name": "backup_restore", "ok": False, "detail": "no state.sqlite.*.bak backup found"})
+    else:
+        latest_bak = backups[-1]
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                restored = Path(tmp_dir) / "restored.sqlite"
+                with closing(sqlite3.connect(f"file:{latest_bak}?mode=ro", uri=True)) as src, closing(
+                    sqlite3.connect(restored)
+                ) as dst:
+                    src.backup(dst)
+                with closing(sqlite3.connect(f"file:{restored}?mode=ro", uri=True)) as chk:
+                    bak_integrity = chk.execute("PRAGMA integrity_check").fetchone()[0]
+                pre_ver = schema_version(restored)
+                post_ver = migrate(restored)
+                idem_ver = migrate(restored)
+            ok = bak_integrity == "ok" and post_ver == SCHEMA_VERSION and idem_ver == SCHEMA_VERSION
+            checks.append({
+                "name": "backup_restore",
+                "ok": ok,
+                "detail": (
+                    f"{latest_bak.name}: integrity={bak_integrity}, "
+                    f"restored v{pre_ver} -> v{post_ver} (idempotent v{idem_ver})"
+                ),
+            })
+        except Exception as exc:
+            checks.append({"name": "backup_restore", "ok": False, "detail": f"restore check failed: {exc}"})
+
+    # 3. Rate limit & permitted provider configuration
+    rate_ok = _http.MIN_INTERVAL_S >= 1.0 and _http.TIMEOUT_S > 0
+    checks.append({
+        "name": "provider_throttle",
+        "ok": rate_ok,
+        "detail": f"MIN_INTERVAL_S={_http.MIN_INTERVAL_S}s, TIMEOUT_S={_http.TIMEOUT_S}s, providers=nse,chittorgarh",
+    })
+
+    # 4. Audited training dataset validation
+    try:
+        training_meta = LA.validate_training_parquet(training_path)
+        checks.append({
+            "name": "training_dataset",
+            "ok": True,
+            "detail": (
+                f"{training_meta['dataset_version']} (policy={training_meta['audit_policy_version']}, "
+                f"clean_open={training_meta['clean_open_count']}, sha256={training_meta['parquet_sha256'][:12]})"
+            ),
+        })
+    except LA.TrainingInputError as exc:
+        checks.append({"name": "training_dataset", "ok": False, "detail": str(exc)})
+
+    v2_live_rows = sum(
+        v for k, v in snapshot_stats.get("provenance_counts", {}).items() if k != "legacy_unknown"
+    )
+    return {
+        "ready": all(c["ok"] for c in checks),
+        "dry_run": True,
+        "network_calls": 0,
+        "checked_at_utc": _utc_iso(datetime.now(timezone.utc)),
+        "live_collection_started": v2_live_rows > 0 or snapshot_stats.get("coverage_rows", 0) > 0,
+        "checks": checks,
+        "snapshot_stats": snapshot_stats,
+        "training_dataset": {
+            k: v for k, v in training_meta.items() if k != "path"
+        },
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Snapshot store diagnostics and readiness check")
+    parser.add_argument("--check-readiness", action="store_true", help="Run offline dry-run collection readiness check")
+    parser.add_argument("--json", action="store_true", help="Print readiness output as JSON")
+    args = parser.parse_args(argv)
+
+    if args.check_readiness:
+        report = check_collection_readiness()
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(f"collection readiness: {'READY' if report['ready'] else 'NOT READY'} (dry_run={report['dry_run']}, network_calls={report['network_calls']})")
+            for chk in report["checks"]:
+                status = "OK" if chk["ok"] else "FAIL"
+                print(f"  [{status}] {chk['name']}: {chk['detail']}")
+        raise SystemExit(0 if report["ready"] else 1)
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

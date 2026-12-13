@@ -6,14 +6,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 import pandas as pd
 
 from ipo_radar.alerts import daemon
 from ipo_radar.alerts.engine import IST
-from ipo_radar.cli import backend
+from ipo_radar.cli import backend, match
 from ipo_radar.cli.analysis import Analysis, build_analysis, newest_reading, predict_all
-from ipo_radar.schema import Prediction
+from ipo_radar.schema import (
+    CONTRACT_VERSION,
+    AliasQuarantine,
+    CacheStatus,
+    ModelStatus,
+    Prediction,
+    TimelineContract,
+)
 
 
 STATUS_ORDER = {"open": 0, "upcoming": 1, "allotment": 2, "closed": 2, "listing_today": 3, "listed": 4}
@@ -30,6 +38,10 @@ class View:
     prediction_errors: list[str] = field(default_factory=list)
     data_as_of: datetime | None = None
     history_note: str | None = None
+    model_status: ModelStatus | None = None
+    cache_status: CacheStatus = field(default_factory=CacheStatus)
+    quarantined_aliases: list[AliasQuarantine] = field(default_factory=list)
+    snapshot_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -56,28 +68,53 @@ def build_view(*, refresh: bool, predict: bool = True) -> View:
     history, history_note = load_history_or_note()
     preds: dict[str, Prediction] = {}
     errors: list[str] = []
-    model_message: str | None = None
-    version: str | None = None
-    unused: dict[str, str] = {}
-    if not predict:
-        model_message = "predictions skipped (--no-predict)"
-    else:
-        try:
-            predictor = backend.predictor()
-        except backend.ModelUnavailable as exc:
-            model_message = str(exc)
-        else:
-            version = predictor.version
-            unused = predictor.not_used
-            preds, errors = predict_all(predictor.predict, live.ipos)
+    predictor, m_status = backend.model_status(predict=predict)
+    model_message = m_status.message
+    version = m_status.version
+    unused: dict[str, str] = dict(m_status.unused_stages)
+    if predictor is not None:
+        preds, errors = predict_all(predictor.predict, live.ipos)
     analyses = [build_analysis(ipo, preds.get(ipo.ipo_id), now=now, history=history, unused=unused)
                 for ipo in live.ipos]
     analyses.sort(key=lambda a: (STATUS_ORDER.get(a.status, 9), a.company))
+    snap_diag = backend.snapshot_stats()
     return View(
         now=now, live=live, analyses=analyses, preds=preds, model_message=model_message,
         model_version=version, prediction_errors=errors, data_as_of=newest_reading(live.ipos),
-        history_note=history_note,
+        history_note=history_note, model_status=m_status, cache_status=live.cache,
+        quarantined_aliases=list(live.quarantined_aliases), snapshot_diagnostics=snap_diag,
     )
+
+
+def build_timeline(query: str, *, view: View | None = None) -> tuple[View, match.Resolution, TimelineContract | None]:
+    """Resolve `query` cleanly from cached/live state (no network force, no alerts) and return snapshot timeline."""
+    resolved_view = view if view is not None else build_view(refresh=False, predict=False)
+    if resolved_view.live.error and not resolved_view.live.ipos:
+        return resolved_view, match.Resolution(None, False, []), None
+    res = match.resolve(query, resolved_view.live.ipos)
+    if res.match is None or res.ambiguous:
+        return resolved_view, res, None
+    ipo = res.match
+    events = backend.snapshot_events(ipo.ipo_id)
+    gaps = backend.snapshot_coverage_gaps(ipo.ipo_id)
+    now = datetime.now(IST)
+    contract = TimelineContract(
+        contract_version=CONTRACT_VERSION,
+        schema_version=CONTRACT_VERSION,
+        ipo_id=ipo.ipo_id,
+        company=ipo.company,
+        symbol=ipo.symbol,
+        market=ipo.market,
+        status=ipo.status,
+        reading_count=len(events),
+        readings=events,
+        coverage_gaps=gaps,
+        stale=resolved_view.cache_status.stale,
+        age_seconds=resolved_view.cache_status.age_seconds,
+        source="sqlite_snapshots",
+        generated_at=now.isoformat(),
+    )
+    return resolved_view, res, contract
 
 
 def send_alerts(view: View) -> AlertOutcome:

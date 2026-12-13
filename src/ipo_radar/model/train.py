@@ -21,6 +21,7 @@ import joblib
 import pandas as pd
 
 from ipo_radar import config
+from ipo_radar.data import label_audit as LA
 from ipo_radar.model import metrics
 from ipo_radar.model import features as F
 from ipo_radar.model.bundle import BUNDLE_CONTRACT_VERSION, Bundle
@@ -52,8 +53,7 @@ class TrainReport:
 
 def data_hash(df: pd.DataFrame) -> str:
     """Eight hex characters identifying the training table, so a bundle can be matched to its data."""
-    digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).to_numpy().tobytes())
-    return digest.hexdigest()[:8]
+    return LA.compute_data_hash(df)
 
 
 def _atomic_write(path: Path, write: Callable[[Path], None]) -> None:
@@ -72,14 +72,18 @@ def _stage_summary(sm) -> dict:
 
 
 def train(df: pd.DataFrame | None = None, out_dir: Path = config.MODELS, seed: int = 7, quick: bool = False,
-          params: dict | None = None, seeds: Sequence[int] | None = None, spec: Design = DEFAULT_DESIGN
-          ) -> TrainReport:
+          params: dict | None = None, seeds: Sequence[int] | None = None, spec: Design = DEFAULT_DESIGN,
+          indices: pd.DataFrame | None = None) -> TrainReport:
     """Train every stage of every routed set and save models/bundle.joblib.
 
     params: LightGBM overrides (the Optuna search's best settings). seeds: one model per seed, averaged at prediction
     time; default is [seed]. Rows without a listing date are dropped (reported)."""
     seed_list = list(seeds) if seeds else [seed]
-    base = pd.read_parquet(config.IPOS_PARQUET) if df is None else df
+    base = (
+        LA.load_training_parquet(config.IPOS_PARQUET)
+        if df is None
+        else LA.validate_training_frame(df, source_label="train() input")
+    )
     warnings: list[str] = []
     usable = base[base["listing_date"].notna()].reset_index(drop=True)
     if len(usable) < len(base):
@@ -87,7 +91,7 @@ def train(df: pd.DataFrame | None = None, out_dir: Path = config.MODELS, seed: i
     if usable[[F.TARGET_OPEN, F.TARGET_CLOSE]].notna().to_numpy().sum() == 0:
         raise ValueError("no rows with a listing-gain target: nothing to train")
     vocab = F.fit_vocab(usable)
-    expanded = F.asof_expand(usable)
+    expanded = F.asof_expand(usable, history=usable, indices=indices)
     expanded["segment"] = [segment_of(m) for m in expanded["market"].astype(str)]
 
     sets: dict[str, dict] = {}
@@ -106,14 +110,14 @@ def train(df: pd.DataFrame | None = None, out_dir: Path = config.MODELS, seed: i
         raise ValueError("no stage had enough rows to train")
 
     selection = [y for y in SELECTION_YEARS if (usable["listing_date"].dt.year == y).any()]
-    raw, _ = run_walk(usable, spec, selection, seed_list, quick, params)
+    raw, _ = run_walk(usable, spec, selection, seed_list, quick, params, indices=indices)
     shrink, shrink_table = choose_shrink(raw) if len(raw) else ({}, {})
     selected = apply_shrink(raw, shrink)
     skill = metrics.skill(selected) if len(selected) else {}
     if not skill:
         warnings.append("no walk-forward block in 2022-2024 had enough rows: skill flags are empty")
     latest = [y for y in LOCKED_YEARS if (usable["listing_date"].dt.year == y).any()]
-    latest_raw, _ = run_walk(usable, spec, latest, seed_list, quick, params)
+    latest_raw, _ = run_walk(usable, spec, latest, seed_list, quick, params, indices=indices)
     latest_shrunk = apply_shrink(latest_raw, shrink)
     recent = {stage: {**st, "years": latest} for stage, st in metrics.stage_status(latest_shrunk).items()} \
         if len(latest_shrunk) else {}
@@ -124,7 +128,8 @@ def train(df: pd.DataFrame | None = None, out_dir: Path = config.MODELS, seed: i
     bundle = Bundle(version=version, trained_at=now.isoformat(timespec="seconds"), n_rows=len(usable),
                     stages=pooled, vocab=vocab, seed=seed, seeds=seed_list, design=spec.as_dict(),
                     routing=dict(spec.routing), alt_sets=sets, skill=skill, recent=recent, shrink=shrink,
-                    params=dict(params or {}), protocol=PROTOCOL, contract_version=BUNDLE_CONTRACT_VERSION)
+                    params=dict(params or {}), protocol=PROTOCOL, contract_version=BUNDLE_CONTRACT_VERSION,
+                    feature_schema_version=F.FEATURE_SCHEMA_VERSION)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw.to_parquet(out_dir / "selection_records.parquet", index=False)
     latest_raw.to_parquet(out_dir / "latest_records.parquet", index=False)

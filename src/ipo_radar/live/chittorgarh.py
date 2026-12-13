@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from datetime import date, datetime, time, timedelta, timezone
 
 import httpx
@@ -28,7 +29,35 @@ from ipo_radar.errors import SourceError
 from ipo_radar.live import _http
 from ipo_radar.live._util import issue_day_index, normalize_exchange, parse_date, parse_number, parse_price_band
 from ipo_radar.live.keys import company_key
+from ipo_radar.redact import redact_diagnostic
 from ipo_radar.schema import LiveIPO, Sourced
+
+_tls = threading.local()
+
+
+def _reset_stats() -> dict[str, object]:
+    stats: dict[str, object] = {"parser_failures": 0, "skipped_pages": 0, "row_count": 0, "errors": []}
+    _tls.stats = stats
+    return stats
+
+
+def _record_failure(reason: str, *, parser: bool = False) -> None:
+    stats = getattr(_tls, "stats", None)
+    if isinstance(stats, dict):
+        stats["skipped_pages"] = int(stats.get("skipped_pages", 0)) + 1
+        if parser:
+            stats["parser_failures"] = int(stats.get("parser_failures", 0)) + 1
+        errors = stats.get("errors")
+        if isinstance(errors, list) and len(errors) < 10:
+            errors.append(redact_diagnostic(reason))
+
+
+def last_fetch_stats() -> dict[str, object]:
+    """Return telemetry from the latest chittorgarh.fetch() call on this thread."""
+    stats = getattr(_tls, "stats", None)
+    if not isinstance(stats, dict):
+        return {"parser_failures": 0, "skipped_pages": 0, "row_count": 0, "errors": []}
+    return dict(stats)
 
 SOURCE = "chittorgarh"
 BASE = "https://www.chittorgarh.com"
@@ -242,6 +271,7 @@ def _discover(client: httpx.Client) -> list[str]:
 
 def fetch(client: httpx.Client | None = None) -> list[LiveIPO]:
     """Every IPO page reachable from the list pages. Failed pages are logged and skipped."""
+    stats = _reset_stats()
     owns = client is None
     client = client or _http.make_client()
     try:
@@ -256,10 +286,18 @@ def fetch(client: httpx.Client | None = None) -> list[LiveIPO]:
                 _http.save_raw(SOURCE, path.strip("/").replace("/", "_") + ".html", body)
             except SourceError as exc:
                 _log.warning("chittorgarh page skipped: %s", exc)
-                errors.append(str(exc))
+                msg = str(exc)
+                errors.append(msg)
+                is_parser = any(k in msg for k in ("layout", "no company heading", "unreadable", "non-numeric"))
+                _record_failure(msg, parser=is_parser)
         if not out:
             raise SourceError(f"chittorgarh: all {len(paths)} IPO pages failed; first: {errors[0]}")
+        stats["row_count"] = len(out)
         return out
+    except SourceError as exc:
+        if "no IPO links" in str(exc):
+            _record_failure(str(exc), parser=True)
+        raise
     finally:
         if owns:
             client.close()

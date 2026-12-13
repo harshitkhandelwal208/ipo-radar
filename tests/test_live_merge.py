@@ -325,3 +325,98 @@ def test_issue_price_comes_from_chittorgarh_when_nse_has_none_and_warns_on_disag
     nse_rows = [ipo("Demo Ltd", issue_price=270.0)]
     rec = merge.merge_sources(nse_rows, cg_rows, failures={}, today=TODAY, now=NOW)[0]
     assert rec.issue_price == 270.0 and any("issue_price disagree" in w for w in rec.warnings)
+
+
+# ---- snapshot coverage integrity on provider outages ------------------------------------------------
+def test_total_failure_records_both_provider_failures_and_preserves_cache_and_cause(monkeypatch):
+    from ipo_radar.live import snapshots
+
+    # Seed valid cached data first.
+    _patch_sources(monkeypatch, lambda: [ipo("Cached Co", symbol="CACHED")], lambda: [])
+    cached = merge.fetch_all(use_cache=True, ttl_seconds=120)
+    assert len(cached) == 1
+    cache_file = config.LIVE_CACHE / "merged.json"
+    cached_bytes = cache_file.read_bytes()
+
+    nse_err = SourceError("NSE 503 outage")
+    cg_err = SourceError("Chittorgarh timeout")
+
+    def fail_nse():
+        raise nse_err
+
+    def fail_cg():
+        raise cg_err
+
+    _patch_sources(monkeypatch, fail_nse, fail_cg)
+
+    with pytest.raises(SourceError, match="no IPO data: nse: NSE 503 outage; chittorgarh: Chittorgarh timeout") as exc_info:
+        merge.fetch_all(use_cache=False)
+    assert exc_info.value.__cause__ in (nse_err, cg_err)
+    assert cache_file.read_bytes() == cached_bytes  # valid cached data not destroyed
+
+    cov = snapshots.read_coverage()
+    failed_sources = {r["source"]: r["reason"] for r in cov if r["status"] == "failed"}
+    assert failed_sources == {"nse": "NSE 503 outage", "chittorgarh": "Chittorgarh timeout"}
+
+
+def test_repeated_failures_partial_failure_and_recovery_record_coverage(monkeypatch):
+    from ipo_radar.live import snapshots
+
+    def fail_nse():
+        raise SourceError("NSE down")
+
+    def fail_cg():
+        raise SourceError("CG down")
+
+    _patch_sources(monkeypatch, fail_nse, fail_cg)
+    for _ in range(2):
+        with pytest.raises(SourceError, match="no IPO data"):
+            merge.fetch_all(use_cache=False)
+
+    cov_after_two = snapshots.read_coverage()
+    assert len([r for r in cov_after_two if r["status"] == "failed"]) == 4  # 2 providers x 2 runs
+    assert len({r["fetch_id"] for r in cov_after_two}) == 2
+
+    # Partial failure: NSE still fails, Chittorgarh recovers -> records NSE failure + issue coverage
+    _patch_sources(
+        monkeypatch,
+        fail_nse,
+        lambda: [ipo("Recover Co", source="chittorgarh", open_date=TODAY, close_date=TODAY, sub={"sub_total": sub(1.5, "chittorgarh")})],
+    )
+    partial = merge.fetch_all(use_cache=False)
+    assert len(partial) == 1 and "nse unavailable: NSE down" in partial[0].warnings
+
+    # Full recovery: both succeed -> records captured coverage and refreshes cache
+    _patch_sources(
+        monkeypatch,
+        lambda: [ipo("Recover Co", source="nse", open_date=TODAY, close_date=TODAY, sub={"sub_total": sub(2.0, "nse")})],
+        lambda: [ipo("Recover Co", source="chittorgarh", open_date=TODAY, close_date=TODAY, sub={"sub_total": sub(2.0, "chittorgarh")})],
+    )
+    recovered = merge.fetch_all(use_cache=False)
+    assert len(recovered) == 1 and recovered[0].warnings == []
+    assert (config.LIVE_CACHE / "merged.json").exists()
+
+    cov_final = snapshots.read_coverage()
+    assert len([r for r in cov_final if r["status"] == "failed"]) == 5  # 4 total + 1 partial
+    assert any(r["ipo_id"] == company_key("Recover Co") and r["status"] == "captured" for r in cov_final)
+
+
+def test_coverage_recording_failure_cannot_hide_original_provider_error(monkeypatch):
+    from ipo_radar.live import snapshots
+
+    def fail_nse():
+        raise SourceError("primary NSE failure")
+
+    def fail_cg():
+        raise SourceError("primary CG failure")
+
+    def broken_cov(*args, **kwargs):
+        raise RuntimeError("sqlite disk full")
+
+    _patch_sources(monkeypatch, fail_nse, fail_cg)
+    monkeypatch.setattr(snapshots, "record_fetch_coverage", broken_cov)
+
+    with pytest.raises(SourceError, match="no IPO data: nse: primary NSE failure; chittorgarh: primary CG failure") as exc_info:
+        merge.fetch_all(use_cache=False)
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("coverage recording failed" in n for n in notes)

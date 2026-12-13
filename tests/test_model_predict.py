@@ -334,3 +334,45 @@ def test_legacy_and_gmp_bundles_are_refused_before_inference(tmp_path, mutator, 
         P.load_model(tmp_path)
     with pytest.raises(ModelNotTrained, match=pattern):
         P.predict(_ipo(), bundle=bad, context=CONTEXT)
+
+
+def test_pre_listing_explicit_request_and_listing_today_reuse_closing_estimate_honestly(real_bundle):
+    live = _ipo(
+        status="listing_today",
+        listing_date=date(2026, 10, 27),
+        sub={"sub_total": Sourced(25.0, "nse"), "sub_qib": Sourced(5.0, "nse"), "sub_retail": Sourced(15.0, "nse")},
+    )
+    stage_chosen, _ = P.choose_stage(live)
+    assert stage_chosen == "pre_listing"
+
+    p_close = P.predict(live, as_of="close", bundle=real_bundle, context=CONTEXT)
+    p_pre = P.predict(live, as_of="pre_listing", bundle=real_bundle, context=CONTEXT)
+    p_auto = P.predict(live, bundle=real_bundle, context=CONTEXT)
+
+    assert p_pre.as_of == "close"
+    assert p_pre.requested_as_of == "pre_listing"
+    assert p_pre.is_reused_estimate is True
+    assert p_pre.source_stage == "close"
+    assert P.REUSED_CLOSE_CAVEAT in p_pre.caveats
+    assert p_pre.open_gain_pct_p50 == pytest.approx(p_close.open_gain_pct_p50)
+    assert p_pre.p_positive_open == pytest.approx(p_close.p_positive_open)
+    assert p_auto.requested_as_of == "pre_listing" and p_auto.is_reused_estimate is True
+
+    # CLI analysis & render expose reuse metadata explicitly
+    from datetime import datetime, timezone
+    from ipo_radar.cli.analysis import build_analysis
+    from ipo_radar.cli.render import show_view
+    from ipo_radar.cli.ui import Ui
+    from rich.console import Console
+
+    analysis = build_analysis(live, p_pre, now=datetime(2026, 10, 27, 3, 30, tzinfo=timezone.utc))
+    assert analysis.model is not None and analysis.model.is_reused_estimate is True
+    assert analysis.model.source_stage == "close"
+    assert analysis.model.requested_as_of == "pre_listing"
+
+    con = Console(record=True, width=100)
+    ui = Ui(plain=True)
+    con.print(show_view(analysis, ui=ui, width=100, model_message=None, history_note=None))
+    rendered = con.export_text()
+    assert "reused at pre_listing" in rendered
+    assert "not a newly trained pre_listing model" in rendered

@@ -313,6 +313,10 @@ def _model(a: Analysis, ui: Ui, width: int, model_message: str | None) -> list[R
         lines.append(Text(f"  drivers (pts): {drivers}", style=DIM))
     if m.close_p50 is not None:
         lines.append(Text(f"  close-day gain, median estimate {m.close_p50:+.0f}%", style=DIM))
+    if m.is_reused_estimate:
+        src = m.source_stage or m.as_of
+        req = m.requested_as_of or "requested stage"
+        lines.append(Text(f"  source stage: {src} (reused at {req}; not a newly trained {req} model)", style=DIM))
     for caveat in m.caveats:
         lines.append(Text(f"  caveat: {caveat}", style=DIM))
     return lines

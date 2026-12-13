@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -26,7 +27,33 @@ from ipo_radar.live import _http
 from ipo_radar.live._http import HTTPStatusError
 from ipo_radar.live._util import parse_date, parse_price_band
 from ipo_radar.live.keys import company_key
+from ipo_radar.redact import redact_diagnostic
 from ipo_radar.schema import LiveIPO, Sourced
+
+_tls = threading.local()
+
+
+def _reset_stats() -> dict[str, object]:
+    stats: dict[str, object] = {"parser_failures": 0, "skipped_details": 0, "row_count": 0, "errors": []}
+    _tls.stats = stats
+    return stats
+
+
+def _record_parser_failure(reason: str) -> None:
+    stats = getattr(_tls, "stats", None)
+    if isinstance(stats, dict):
+        stats["parser_failures"] = int(stats.get("parser_failures", 0)) + 1
+        errors = stats.get("errors")
+        if isinstance(errors, list) and len(errors) < 10:
+            errors.append(redact_diagnostic(reason))
+
+
+def last_fetch_stats() -> dict[str, object]:
+    """Return telemetry from the latest nse.fetch() call on this thread."""
+    stats = getattr(_tls, "stats", None)
+    if not isinstance(stats, dict):
+        return {"parser_failures": 0, "skipped_details": 0, "row_count": 0, "errors": []}
+    return dict(stats)
 
 SOURCE = "nse"
 BASE = "https://www.nseindia.com"
@@ -168,13 +195,19 @@ def _fetch_bids(client: httpx.Client, ipo: LiveIPO, fetched_at: datetime) -> Non
     try:
         body = _http.get(client, url, SOURCE, headers=_api_headers())
     except SourceError as exc:
-        ipo.warnings.append(f"nse category split unavailable: {exc}")
+        msg = f"nse category split unavailable: {exc}"
+        ipo.warnings.append(msg)
+        stats = getattr(_tls, "stats", None)
+        if isinstance(stats, dict):
+            stats["skipped_details"] = int(stats.get("skipped_details", 0)) + 1
         return
     try:
         payload = json.loads(body)
         ipo.sub.update(parse_bid_details(payload, ipo.symbol, fetched_at))
     except (ValueError, SourceError) as exc:
-        ipo.warnings.append(f"nse category split unreadable: {exc}")
+        msg = f"nse category split unreadable: {exc}"
+        ipo.warnings.append(msg)
+        _record_parser_failure(msg)
     _http.save_raw(SOURCE, f"bid-{_safe(ipo.symbol)}.json", body)
 
 
@@ -203,6 +236,7 @@ def _api_json(client: httpx.Client, path: str, *, retry_cookies: bool = True) ->
     try:
         return json.loads(body)
     except ValueError as exc:
+        _record_parser_failure(f"nse: {path} invalid JSON")
         raise SourceError(f"nse: {path} did not return JSON (blocked or changed?)") from exc
 
 
@@ -220,10 +254,17 @@ def _parse_current(payload: object) -> dict[str, list[dict]]:
 
 def fetch(client: httpx.Client | None = None, today: date | None = None) -> list[LiveIPO]:
     """Current, upcoming and recently listed NSE issues. Raises SourceError only if the feed itself fails."""
+    stats = _reset_stats()
     owns = client is None
     client = client or _http.make_client()
     try:
-        return _fetch(client, today or date.today())
+        rows = _fetch(client, today or date.today())
+        stats["row_count"] = len(rows)
+        return rows
+    except SourceError as exc:
+        if "layout changed" in str(exc) or "did not return JSON" in str(exc) or "non-numeric" in str(exc) or "implausible" in str(exc):
+            _record_parser_failure(str(exc))
+        raise
     finally:
         if owns:
             client.close()

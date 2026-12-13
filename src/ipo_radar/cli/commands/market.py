@@ -16,7 +16,8 @@ from ipo_radar.cli import backend, fmt, match, render, service
 from ipo_radar.cli.analysis import to_jsonable
 from ipo_radar.cli.render import DIM, WARN, HistoryRow
 from ipo_radar.cli.ui import EXIT_ERROR, PlainOption, Ui, fail, not_available, ui_from
-from ipo_radar.schema import ALL_COLS
+from ipo_radar.redact import redact_diagnostic, redact_mapping
+from ipo_radar.schema import ALL_COLS, CONTRACT_VERSION, ModelStatus
 
 
 class Market(str, Enum):
@@ -36,16 +37,43 @@ class SortKey(str, Enum):
 
 
 def _emit_json(payload: object) -> None:
-    typer.echo(json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2))
+    typer.echo(json.dumps(redact_mapping(to_jsonable(payload)), ensure_ascii=False, indent=2))
 
 
 def _no_live_data(ui: Ui, view: service.View, as_json: bool) -> None:
     """Exit 1. In JSON mode the reason goes into the JSON only, so stdout stays parseable."""
-    message = f"no live IPO data: {view.live.error}"
+    message = redact_diagnostic(f"no live IPO data: {view.live.error}")
     if as_json:
-        _emit_json({"error": message})
+        _emit_json({
+            "contract_version": CONTRACT_VERSION,
+            "schema_version": CONTRACT_VERSION,
+            "error": message,
+            "error_code": "no_live_data",
+            "cache": view.cache_status,
+        })
         raise typer.Exit(EXIT_ERROR)
     fail(ui, message)
+
+
+def _query_error(ui: Ui, res: match.Resolution, query: str, as_json: bool) -> None:
+    if res.ambiguous:
+        names = ", ".join(f'"{i.company}"' + (f" ({i.symbol})" if i.symbol else "") for i in res.choices)
+        msg = f"'{query}' matches {len(res.choices)} IPOs. Did you mean {names}? Use the full name."
+        code = "ambiguous_query"
+    else:
+        hint = (" Closest: " + ", ".join(f'"{i.company}"' for i in res.choices)) if res.choices else ""
+        msg = f"no live IPO matches '{query}'.{hint} Run `ipo live` to see what is listed."
+        code = "not_found"
+    if as_json:
+        _emit_json({
+            "contract_version": CONTRACT_VERSION,
+            "schema_version": CONTRACT_VERSION,
+            "error": msg,
+            "error_code": code,
+            "choices": [{"ipo_id": i.ipo_id, "company": i.company, "symbol": i.symbol} for i in res.choices],
+        })
+        raise typer.Exit(EXIT_ERROR)
+    fail(ui, msg)
 
 
 def _alert_items(run: daemon.RunResult | None) -> list[tuple[str, list[tuple[str, str, str]]]]:
@@ -67,6 +95,9 @@ def _print_dashboard(ui: Ui, view: service.View, alerts: service.AlertOutcome | 
                                        model_message=view.model_message))
     console.print()
     console.print(render.health_block(view.live.health, view.data_as_of, view.now, view.now))
+    if view.cache_status.stale and view.cache_status.stale_reason:
+        age = f"{round(view.cache_status.age_seconds)}s" if view.cache_status.age_seconds is not None else "unknown age"
+        console.print(Text(f"stale cache ({age}): {view.cache_status.stale_reason}", style=WARN))
     if view.prediction_errors:
         console.print(Text(f"model could not predict {len(view.prediction_errors)} IPO(s): "
                            + "; ".join(view.prediction_errors[:3]), style=WARN))
@@ -77,12 +108,30 @@ def _print_dashboard(ui: Ui, view: service.View, alerts: service.AlertOutcome | 
 
 
 def _dashboard_json(view: service.View, alerts: service.AlertOutcome | None) -> dict[str, object]:
+    m_status = view.model_status or ModelStatus(
+        available=view.model_version is not None and view.model_message is None,
+        status="ready" if view.model_version and not view.model_message else "missing",
+        version=view.model_version,
+        reason=view.model_message,
+        message=view.model_message,
+    )
+    parser_failures = sum(int(m.get("parser_failures", 0) or 0) for m in view.live.source_metrics.values())
     return {
-        "schema_version": 2,
+        "contract_version": CONTRACT_VERSION,
+        "schema_version": CONTRACT_VERSION,
         "fetched_at": view.now,
         "sources": view.live.health,
         "model": {"message": view.model_message, "version": view.model_version},
+        "model_status": m_status,
+        "cache": view.cache_status,
         "history_note": view.history_note,
+        "diagnostics": {
+            "quarantined_aliases": view.quarantined_aliases,
+            "parser_failures": parser_failures,
+            "source_metrics": view.live.source_metrics,
+            "snapshots": view.snapshot_diagnostics,
+            "prediction_errors": view.prediction_errors,
+        },
         "ipos": view.analyses,
         "alerts": None if alerts is None else {
             "status": alerts.status, "note": alerts.note,
@@ -142,12 +191,9 @@ def show(
     if view.live.error and not view.live.ipos:
         _no_live_data(ui, view, as_json)
     res = match.resolve(query, view.live.ipos)
-    if res.ambiguous:
-        names = ", ".join(f'"{i.company}"' + (f" ({i.symbol})" if i.symbol else "") for i in res.choices)
-        fail(ui, f"'{query}' matches {len(res.choices)} IPOs. Did you mean {names}? Use the full name.")
-    if res.match is None:
-        hint = (" Closest: " + ", ".join(f'"{i.company}"' for i in res.choices)) if res.choices else ""
-        fail(ui, f"no live IPO matches '{query}'.{hint} Run `ipo live` to see what is listed.")
+    if res.ambiguous or res.match is None:
+        _query_error(ui, res, query, as_json)
+    assert res.match is not None
     analysis = next(a for a in view.analyses if a.ipo_id == res.match.ipo_id)
     if as_json:
         _emit_json(analysis)
@@ -155,6 +201,34 @@ def show(
     console = ui.console()
     console.print(render.show_view(analysis, ui=ui, width=console.width, model_message=view.model_message,
                                    history_note=view.history_note))
+
+
+def timeline(
+    ctx: typer.Context,
+    plain: PlainOption = False,
+    query: str = typer.Argument(..., help="Company name or exchange symbol, e.g. 'tonbo'."),
+    as_json: bool = typer.Option(False, "--json", help="Print the snapshot timeline as JSON."),
+) -> None:
+    """Chronological subscription snapshot timeline for one IPO (read-only, no network force or alerts)."""
+    ui = ui_from(ctx, plain)
+    view, res, contract = service.build_timeline(query)
+    if view.live.error and not view.live.ipos:
+        _no_live_data(ui, view, as_json)
+    if res.ambiguous or res.match is None:
+        _query_error(ui, res, query, as_json)
+    assert contract is not None
+    if as_json:
+        _emit_json(contract)
+        return
+    console = ui.console()
+    console.print(Text(f"{contract.company} ({contract.ipo_id}) — {contract.reading_count} snapshot readings"))
+    for row in contract.readings[-15:]:
+        console.print(Text(
+            f"  {row.get('observed_at_utc')}  {row.get('session_ist')}  {row.get('category')}={row.get('value')}{row.get('unit') or ''}  [{row.get('provider')}]",
+            style=DIM,
+        ))
+    if contract.coverage_gaps:
+        console.print(Text(f"  coverage gaps recorded: {len(contract.coverage_gaps)}", style=WARN))
 
 
 def _as_date(value: object) -> date | None:

@@ -21,17 +21,19 @@ import pandas as pd
 
 from ipo_radar import config
 from ipo_radar.data import context as ctx_mod
+from ipo_radar.data import label_audit as LA
 from ipo_radar.model import ModelNotTrained
 from ipo_radar.model import features as F
+from ipo_radar.model import registry
 from ipo_radar.model.bundle import BUNDLE_CONTRACT_VERSION, Bundle, StageModels
 from ipo_radar.model.design import segment_of
 from ipo_radar.model.fitting import adjust_intervals, calibrate_prob, raw_components, shrink_quantiles
-from ipo_radar.schema import CONTEXT_COLS, LiveIPO, Prediction
+from ipo_radar.schema import LiveIPO, Prediction
 
 MIN_MARKET_ROWS = 100    # fewer training IPOs in the market than this and the estimate is flagged
 SME_MIN_ROWS = 200       # an SME issue is flagged when the training set has fewer SME IPOs than this
 TOP_DRIVERS = 6
-CLOSED_STATUS = ("closed", "allotment", "listing_today", "listed")
+CLOSED_STATUS = ("closed", "allotment", "listed")
 SUB_KEYS = ("sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail", "sub_employee", "sub_shareholder",
             "sub_total")
 VALUATION_CAVEAT = "valuation and financial ratios are not in the live feed; the model treats them as unknown"
@@ -39,6 +41,10 @@ NO_CLEAR_CAVEAT = ("no clear difference from the historical median at this stage
 SHRINK_CAVEAT = "estimate shrunk toward the historical median at this stage (release weight, selected on 2022-2024)"
 NO_MODEL_CAVEAT = ("model estimate not used at this stage (release weight 0): the historical median is shown")
 MODEL_RANGE_CAVEAT = "model's own range, not used at this stage: p10 {}, p50 {}, p90 {} pp"
+REUSED_CLOSE_CAVEAT = (
+    "pre_listing stage reuses the close-stage estimate "
+    "(no separate pre_listing model trained; original stage: close)"
+)
 # The CLI reads model_used from this caveat: when it is present the p50 is the segment median, not the model.
 WORSE_CAVEAT = "worse than the historical median at this stage on the latest blocks, 95% CI entirely above zero"
 SKILL_PROB_CAVEAT = "the chance of opening above the issue price does not beat the base rate at this stage"
@@ -50,13 +56,19 @@ def _model_file(path: Path) -> Path:
 
 
 def validate_bundle(obj: object, *, label: str = "bundle") -> Bundle:
-    """Verify that `obj` matches the active GMP-free contract before inference; raises ModelNotTrained otherwise."""
+    """Verify that `obj` matches the active GMP-free contract and feature schema before inference."""
     if not isinstance(obj, Bundle):
         raise ModelNotTrained(f"{label} is not a model bundle: run `ipo train`")
     if getattr(obj, "contract_version", None) != BUNDLE_CONTRACT_VERSION:
         raise ModelNotTrained(
             f"the saved model uses incompatible contract version {getattr(obj, 'contract_version', 'legacy')!r}: "
             "run `ipo train`"
+        )
+    schema_ver = getattr(obj, "feature_schema_version", None)
+    if schema_ver != registry.FEATURE_SCHEMA_VERSION:
+        raise ModelNotTrained(
+            f"the saved model uses incompatible feature schema version {schema_ver!r} "
+            f"(expected {registry.FEATURE_SCHEMA_VERSION!r}): run `ipo train`"
         )
     design = getattr(obj, "design", None) or {}
     if isinstance(design, dict) and "gmp_model" in design:
@@ -67,6 +79,10 @@ def validate_bundle(obj: object, *, label: str = "bundle") -> Bundle:
                 raise ModelNotTrained(f"the saved model contains retired/unknown stage {stage!r}: run `ipo train`")
             if getattr(sm, "gmp_linear", None) is not None or any("gmp" in f for f in sm.features):
                 raise ModelNotTrained("the saved model references retired GMP features: run `ipo train`")
+            try:
+                registry.validate_stage_eligibility(stage, sm.features)
+            except registry.FeatureEligibilityError as exc:
+                raise ModelNotTrained(f"the saved model uses incompatible feature set ({exc}): run `ipo train`") from exc
             if sm.features != F.stage_features(stage):
                 raise ModelNotTrained("the saved model was built with another feature set: run `ipo train`")
     return obj
@@ -106,10 +122,13 @@ LAST_DAY_CAVEAT = ("issue still open: final subscription is usually higher (inst
 
 
 def choose_stage(live: LiveIPO, today: date | None = None) -> tuple[str, list[str]]:
-    """The stage the live state supports, with caveats about what is not used. On the last issue day with live
-    category subscription but no day-wise snapshot, the 'close' stage is used on the live 'Now' values."""
+    """The cutoff stage the live state supports, with caveats about what is not used."""
     today = today or date.today()
     days = sorted(d for d, values in live.sub_by_day.items() if values)
+    if live.status == "listing_today":
+        caveats = [] if any(_has_value(live, k) for k in SUB_KEYS) else [
+            "issue closed but the final subscription is not published yet"]
+        return "pre_listing", caveats
     if live.status in CLOSED_STATUS:
         caveats = [] if any(_has_value(live, k) for k in SUB_KEYS) else [
             "issue closed but the final subscription is not published yet"]
@@ -139,14 +158,30 @@ def _resolve(models: dict[str, StageModels], stage: str) -> tuple[str, str | Non
     return used, f"no model for stage {stage}; the {used} model was applied"
 
 
+@functools.lru_cache(maxsize=4)
+def _load_history_cached(path_str: str, mtime_ns: int, size: int) -> pd.DataFrame:
+    return LA.load_training_parquet(Path(path_str))
+
+
+def _default_history() -> pd.DataFrame | None:
+    path = Path(config.IPOS_PARQUET)
+    if not path.is_file():
+        return None
+    try:
+        st = path.stat()
+        return _load_history_cached(str(path), st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
 @functools.lru_cache(maxsize=64)
 def _live_context_cached(market: str, as_of_iso: str, hour: str) -> tuple[tuple[tuple[str, float], ...], tuple[str, ...]]:
     """Public live_context, cached per market, day and hour (NSE is polled at most once an hour per market)."""
     try:
         raw = ctx_mod.live_context(market, today=date.fromisoformat(as_of_iso))
     except Exception as exc:  # unknown market or a source failure: missing context, never a crash
-        return tuple((c, math.nan) for c in CONTEXT_COLS), (f"live context unavailable: {type(exc).__name__}",)
-    values = tuple((c, float(raw[c]) if raw.get(c) is not None else math.nan) for c in CONTEXT_COLS)
+        return tuple((c, math.nan) for c in ctx_mod.EXTENDED_CONTEXT_COLS), (f"live context unavailable: {type(exc).__name__}",)
+    values = tuple((c, float(raw[c]) if raw.get(c) is not None else math.nan) for c in ctx_mod.EXTENDED_CONTEXT_COLS)
     notes = [str(n) for n in raw.get("context_notes", [])]
     as_of = raw.get("context_as_of")
     notes.append(f"market context as of {as_of}" if as_of else "market context has no dated value")
@@ -199,31 +234,44 @@ def _drivers(model, X: pd.DataFrame, z_pred: float, p50_pct: float) -> list[tupl
 
 
 def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = None,
-            context: Mapping[str, float] | None = None, today: date | None = None) -> Prediction:
+            context: Mapping[str, float] | None = None, today: date | None = None,
+            history: pd.DataFrame | None = None, indices: pd.DataFrame | None = None,
+            as_of_utc: datetime | None = None) -> Prediction:
     """Estimate the listing gain for one live IPO. `as_of` overrides the stage chosen from the live state; `context`
     overrides the market context (default: live_context_for)."""
     b = validate_bundle(bundle, label="supplied bundle") if bundle is not None else load_model()
     caveats: list[str] = []
     if as_of is None:
-        stage, caveats = choose_stage(live, today)
+        requested_stage, caveats = choose_stage(live, today)
     else:
-        F.stage_index(as_of)  # raises ValueError for an unknown stage
-        stage = as_of
+        if as_of not in F.CUTOFF_STAGES:
+            raise ValueError(f"unknown stage {as_of!r}; expected one of {F.CUTOFF_STAGES}")
+        requested_stage = as_of
+    model_stage = "close" if requested_stage == "pre_listing" else requested_stage
     segment = segment_of(live.market)
     set_name = b.routing.get(segment) if segment else None
     if set_name not in (None, "pooled") and set_name not in b.alt_sets:
         caveats.append(f"model set {set_name} is not in the bundle; the pooled model was used")
     models = b.set_models(set_name)
-    stage, fallback = _resolve(models, stage)
-    if fallback:
+    stage, fallback = _resolve(models, model_stage)
+    if requested_stage == "pre_listing":
+        caveats.append(
+            REUSED_CLOSE_CAVEAT
+            if stage == "close"
+            else f"pre_listing stage reuses the {stage}-stage estimate "
+                 f"(no separate pre_listing model trained; original stage: {stage})"
+        )
+    elif fallback:
         caveats.append(fallback)
     sm = models[stage]
     if context is None:
         context, notes = live_context_for(live.market, live.open_date)
         caveats += notes
-    row = F.live_to_row(live, stage, b.vocab, context)
+    hist = history if history is not None else _default_history()
+    row = F.live_to_row(live, stage, b.vocab, context, history=hist, indices=indices, as_of_utc=as_of_utc)
     if list(row.columns) != sm.features:
         raise ModelNotTrained("the input columns do not match the saved model: run `ipo train`")
+    registry.validate_stage_eligibility(stage, list(row.columns))
 
     comp = raw_components(sm, row)
     lo, hi = adjust_intervals(sm.conf, comp["p10"], comp["p50"], comp["p90"], [segment])
@@ -269,4 +317,7 @@ def predict(live: LiveIPO, as_of: str | None = None, bundle: Bundle | None = Non
         drivers=_drivers(sm.q50, row, z50, float(comp["gbm"][0, 1])),
         model_version=b.version,
         reliable=not reasons and skill_ok and not worse_now, caveats=caveats,
+        requested_as_of=requested_stage,
+        is_reused_estimate=(requested_stage == "pre_listing" or stage != requested_stage),
+        source_stage=stage,
     )

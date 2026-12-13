@@ -16,7 +16,8 @@ import pandas as pd
 
 from ipo_radar.cli import fmt
 from ipo_radar.cli.model_rules import NO_MODEL_CAVEAT, NO_MODEL_REASON, own_range
-from ipo_radar.schema import LiveIPO, Prediction
+from ipo_radar.redact import redact_diagnostic
+from ipo_radar.schema import CONTRACT_VERSION, LiveIPO, Prediction
 
 HUGE_ISSUE_CR = 5000.0                # crore; issues this large need very deep demand
 OFS_HIGH_PCT = 70.0                   # offer-for-sale share above which most money goes to existing holders
@@ -44,6 +45,10 @@ class SourceStatus:
     name: str
     state: str          # ok | down | unknown
     detail: str = ""
+    latency_ms: float | None = None
+    row_count: int | None = None
+    parser_failures: int = 0
+    last_success: str | None = None
 
 
 @dataclass
@@ -78,6 +83,8 @@ class SubRow:
     pctile_n: int
     source: str
     fetched_at: datetime | None
+    unit: str = "x"
+    source_timestamp: datetime | None = None
 
 
 @dataclass
@@ -97,6 +104,9 @@ class ModelView:
     drivers: list[tuple[str, float]]
     caveats: list[str]
     version: str
+    requested_as_of: str | None = None
+    is_reused_estimate: bool = False
+    source_stage: str | None = None
 
 
 @dataclass
@@ -123,6 +133,9 @@ class Analysis:
     warnings: list[str]
     sources: list[str]
     summary: str
+    contract_version: int = CONTRACT_VERSION
+    schema_version: int = CONTRACT_VERSION
+    provenance: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def sub(self, key: str) -> SubRow | None:
         return next((s for s in self.subs if s.key == key), None)
@@ -196,7 +209,9 @@ def _subs(ipo: LiveIPO, seg: pd.DataFrame | None) -> list[SubRow]:
         series = seg[key] if seg is not None and key in seg.columns else None
         pctile, n = _rank(now, series)
         rows.append(SubRow(key, label, now, days, pctile, n,
-                           (s.source or "") if s is not None else "", s.fetched_at if s is not None else None))
+                           (s.source or "") if s is not None else "", s.fetched_at if s is not None else None,
+                           unit=(s.unit or "x") if s is not None else "x",
+                           source_timestamp=s.source_timestamp if s is not None else None))
     return rows
 
 
@@ -220,6 +235,9 @@ def _model(pred: Prediction, reason: str | None) -> ModelView:
         p_positive=pred.p_positive_open, close_p50=_clean(pred.close_gain_pct_p50),
         reliable=pred.reliable,
         drivers=list(pred.drivers), caveats=list(pred.caveats), version=pred.model_version,
+        requested_as_of=getattr(pred, "requested_as_of", None),
+        is_reused_estimate=bool(getattr(pred, "is_reused_estimate", False)),
+        source_stage=getattr(pred, "source_stage", None),
     )
 
 
@@ -300,8 +318,9 @@ def build_analysis(ipo: LiveIPO, pred: Prediction | None, *, now: datetime,
         ipo_id=ipo.ipo_id, company=ipo.company, symbol=ipo.symbol, market=ipo.market,
         segment=SEGMENT_NAMES.get(ipo.market, ipo.market), status=ipo.status, as_of=now,
         timeline=_timeline(ipo, today), issue=issue, subs=subs, model=model, flags=flags,
-        warnings=list(ipo.warnings), sources=list(ipo.sources),
+        warnings=[redact_diagnostic(w) for w in ipo.warnings], sources=list(ipo.sources),
         summary=_summary(model, subs, flags),
+        provenance=dict(ipo.provenance),
     )
 
 

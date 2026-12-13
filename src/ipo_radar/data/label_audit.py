@@ -6,8 +6,10 @@ by year, segment, and reason plus sensitivity comparisons.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,14 +18,34 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from ipo_radar.schema import MARKETS
+from ipo_radar.schema import ALL_COLS, MARKETS
+
+AUDIT_POLICY_VERSION = "task04.1-v2"
+DATASET_SCHEMA_VERSION = 2
+AUDITED_IPOS_FILENAME = "ipos.audited-v2.parquet"
+DATASET_MANIFEST_FILENAME = "dataset_manifest.json"
+META_POLICY_VERSION = b"ipo_radar_audit_policy_version"
+META_SCHEMA_VERSION = b"ipo_radar_dataset_schema_version"
+META_DATASET_VERSION = b"ipo_radar_dataset_version"
+META_DATA_HASH = b"ipo_radar_data_hash"
+META_AUDITED_AT = b"ipo_radar_audited_at_utc"
+META_RAW_AVAILABLE = b"ipo_radar_raw_inputs_available"
+META_GMP_RETIRED = b"ipo_radar_gmp_retired"
+META_SOURCE_SHA256 = b"ipo_radar_source_sha256"
 
 EXCHANGE_PRIORITY = ("NSE", "BSE", "MCX-SX")
 EXCHANGE_PRIMARY_RULE = (
     "Prefer NSE whenever NSE appears in resolved exchange tokens (including dual-listed BSE,NSE); "
     "use BSE only for BSE-exclusive issues."
 )
+
+
+class TrainingInputError(ValueError):
+    """Raised when training, evaluation, search, or Kaggle inputs are unaudited or incompatible."""
+
 
 STATUS_VALID_NONZERO = "valid_nonzero"
 STATUS_VERIFIED_FLAT = "verified_flat"
@@ -45,6 +67,38 @@ AUDIT_REASONS = (
     STATUS_UNRESOLVED,
 )
 
+DISALLOWED_OPEN_LABEL_STATUSES = frozenset({
+    STATUS_DISPUTED,
+    STATUS_UNRESOLVED,
+    STATUS_PLACEHOLDER_ZERO,
+    STATUS_DUPLICATE,
+    STATUS_MISSING_PRICE,
+    STATUS_INVALID_DENOMINATOR,
+})
+
+
+def valid_open_label_mask(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(valid_mask, disputed_or_unverified_mask)` excluding disputed/unverified audit rows."""
+    n = len(df)
+    bad = np.zeros(n, dtype=bool)
+    if n == 0:
+        return ~bad, bad
+    if "is_disputed" in df.columns:
+        disp = df["is_disputed"].map(
+            lambda v: bool(v) if v is not None and not (isinstance(v, float) and math.isnan(v)) else False
+        )
+        bad |= disp.to_numpy(dtype=bool)
+    if "open_label_status" in df.columns:
+        st_bad = df["open_label_status"].map(
+            lambda s: (
+                s is not None
+                and not (isinstance(s, float) and math.isnan(s))
+                and str(s) in DISALLOWED_OPEN_LABEL_STATUSES
+            )
+        )
+        bad |= st_bad.to_numpy(dtype=bool)
+    return ~bad, bad
+
 OPEN_AUDIT_COLS = [
     "ipo_id", "market", "listing_date", "listing_year", "exchange", "selected_exchange",
     "source", "issue_price", "px_open", "reconstructed_open_gain_pct",
@@ -56,6 +110,7 @@ QUARANTINE_COLS = [
     "open_label_status", "open_label_reason", "issue_price", "px_open",
     "reconstructed_open_gain_pct", "candidate_open_gain_pct", "candidate_values", "source",
 ]
+
 
 
 def normalize_exchange_tokens(exchange: object) -> tuple[str, ...]:
@@ -314,6 +369,8 @@ def aggregate_label_audit(
     return {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "policy": {
+            "audit_policy_version": AUDIT_POLICY_VERSION,
+            "dataset_schema_version": DATASET_SCHEMA_VERSION,
             "exchange_priority": list(EXCHANGE_PRIORITY),
             "exchange_selection_rule": EXCHANGE_PRIMARY_RULE,
             "reconstruction_formula": "100 * (listing_open / final_offer_price - 1)",
@@ -337,10 +394,9 @@ def _classify_existing_zero_row(row: pd.Series, raw_india_available: bool) -> tu
     has_hl = pd.notna(row.get("list_high_gain_pct")) or pd.notna(row.get("list_low_gain_pct"))
     all_zero_bar = (
         has_hl
-        and has_close
         and _finite_float(row.get("list_high_gain_pct")) == 0.0
         and _finite_float(row.get("list_low_gain_pct")) == 0.0
-        and _finite_float(close_val) == 0.0
+        and (not has_close or _finite_float(close_val) == 0.0)
     )
 
     if market == "US":
@@ -505,6 +561,7 @@ def render_label_audit_markdown(audit: dict[str, Any], *, title: str = "# Traini
         title, "",
         f"Generated {audit['generated_at_utc']}. Aggregate counts only (no raw payloads or private paths).", "",
         "## 1. Exchange Selection, Source Priority, and Zero Policy", "",
+        f"- **Audit policy version:** `{audit['policy'].get('audit_policy_version', AUDIT_POLICY_VERSION)}` (dataset schema `v{audit['policy'].get('dataset_schema_version', DATASET_SCHEMA_VERSION)}`)",
         f"- **Exchange selection priority:** `{' > '.join(audit['policy']['exchange_priority'])}` — {audit['policy']['exchange_selection_rule']}",
         f"- **Reconstruction formula:** `{audit['policy']['reconstruction_formula']}`",
         "- **Zero & dispute policy:** Verified flat listings (`open == offer > 0` confirmed by primary-exchange OHLC or multi-source agreement) are retained as `0.0%`; unverified placeholder zeros, invalid denominators, missing prices, duplicates, and unresolved conflicts are separated (`list_open_gain_pct = NaN` in primary training) and quarantined.",
@@ -595,22 +652,424 @@ def render_label_audit_markdown(audit: dict[str, Any], *, title: str = "# Traini
     return "\n".join(lines)
 
 
+# ---- audited training dataset materialization & validation ------------------------------------------
+
+_QUARANTINED_STATUSES = frozenset({STATUS_DISPUTED, STATUS_PLACEHOLDER_ZERO, STATUS_UNRESOLVED})
+
+
+def compute_data_hash(df: pd.DataFrame) -> str:
+    """Eight hex characters identifying a training DataFrame deterministically."""
+    digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).to_numpy().tobytes())
+    return digest.hexdigest()[:8]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, write_fn) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".tmp-{os.getpid()}-{path.name}")
+    try:
+        write_fn(tmp)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def validate_training_frame(
+    df: pd.DataFrame,
+    *,
+    source_label: str = "training input",
+    quarantine_ids: set[str] | frozenset[str] | None = None,
+) -> pd.DataFrame:
+    """Validate that a training/evaluation DataFrame is GMP-free and has no disputed/invalid primary labels."""
+    if not isinstance(df, pd.DataFrame):
+        raise TrainingInputError(f"{source_label} must be a pandas DataFrame, got {type(df).__name__}")
+
+    gmp_cols = [str(c) for c in df.columns if "gmp" in str(c).lower()]
+    if gmp_cols:
+        raise TrainingInputError(
+            f"{source_label} contains retired GMP column(s) {gmp_cols}; rebuild or materialize an audited "
+            "GMP-free dataset before training/evaluation"
+        )
+
+    required = ("ipo_id", "market", "listing_date", "issue_price", "list_open_gain_pct", "list_close_gain_pct")
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise TrainingInputError(
+            f"{source_label} is missing required column(s) {missing}; rebuild the dataset with `ipo data build`"
+        )
+
+    attr_policy = df.attrs.get("audit_policy_version")
+    if attr_policy is not None and str(attr_policy) != AUDIT_POLICY_VERSION:
+        raise TrainingInputError(
+            f"{source_label} uses incompatible audit policy {attr_policy!r} (expected {AUDIT_POLICY_VERSION!r}); "
+            "regenerate the audited dataset"
+        )
+
+    open_vals = pd.to_numeric(df["list_open_gain_pct"], errors="coerce")
+    has_open = open_vals.notna()
+    if has_open.any():
+        bad_gain = has_open & (open_vals < -100.0)
+        if bad_gain.any():
+            raise TrainingInputError(
+                f"{source_label} has {int(bad_gain.sum())} row(s) with impossible list_open_gain_pct < -100%"
+            )
+        issue_px = pd.to_numeric(df["issue_price"], errors="coerce")
+        bad_denom = has_open & (issue_px.isna() | (issue_px <= 0.0))
+        if bad_denom.any():
+            raise TrainingInputError(
+                f"{source_label} has {int(bad_denom.sum())} row(s) with non-null list_open_gain_pct and "
+                "missing/non-positive issue_price"
+            )
+
+    for status_col in ("_open_label_status", "open_label_status"):
+        if status_col in df.columns:
+            bad_status = df[status_col].astype("string").isin(list(_QUARANTINED_STATUSES)) & has_open
+            if bad_status.any():
+                raise TrainingInputError(
+                    f"{source_label} contains {int(bad_status.sum())} disputed/placeholder/unresolved row(s) "
+                    "with non-null list_open_gain_pct; exclude quarantined labels before training"
+                )
+    if "is_disputed" in df.columns:
+        disp_col = df["is_disputed"].fillna(False).astype(bool) & has_open
+        if disp_col.any():
+            raise TrainingInputError(
+                f"{source_label} contains {int(disp_col.sum())} disputed row(s) with non-null list_open_gain_pct"
+            )
+
+    q_ids = set(quarantine_ids or ())
+    attr_q = df.attrs.get("quarantined_ids")
+    if attr_q:
+        q_ids.update(str(x) for x in attr_q)
+    if q_ids and has_open.any():
+        overlap = df.loc[has_open, "ipo_id"].astype(str).isin(q_ids)
+        if overlap.any():
+            raise TrainingInputError(
+                f"{source_label} contains {int(overlap.sum())} quarantined ipo_id(s) with non-null "
+                "list_open_gain_pct; exclude quarantined labels before training"
+            )
+    return df
+
+
+def read_parquet_audit_metadata(path: Path) -> dict[str, str]:
+    """Decode `ipo_radar_*` Arrow schema metadata from a Parquet file without loading rows."""
+    schema = pq.read_schema(path)
+    meta = schema.metadata or {}
+    out: dict[str, str] = {}
+    for k, v in meta.items():
+        if k.startswith(b"ipo_radar_"):
+            out[k.decode("utf-8")] = v.decode("utf-8")
+    return out
+
+
+def validate_training_parquet(path: Path, *, check_manifest: bool = True) -> dict[str, Any]:
+    """Validate an on-disk Parquet training input for audit policy, GMP retirement, and manifest consistency."""
+    path = Path(path)
+    if not path.is_file():
+        raise TrainingInputError(
+            f"training dataset missing at {path}; run `ipo data build` or generate the audited dataset"
+        )
+
+    try:
+        schema = pq.read_schema(path)
+    except Exception as exc:
+        raise TrainingInputError(f"cannot read Parquet schema at {path}: {exc}") from exc
+
+    col_names = list(schema.names)
+    gmp_cols = [c for c in col_names if "gmp" in c.lower()]
+    if gmp_cols:
+        raise TrainingInputError(
+            f"training input {path} is incompatible (contains retired GMP column(s) {gmp_cols}); "
+            "generate or point to an audited GMP-free v2 dataset"
+        )
+
+    missing_cols = [c for c in ALL_COLS if c not in col_names]
+    if missing_cols:
+        raise TrainingInputError(
+            f"training input {path} is missing expected v2 column(s) {missing_cols}; "
+            "rebuild with `ipo data build` or materialize the audited dataset"
+        )
+
+    raw_meta = schema.metadata or {}
+    policy = raw_meta.get(META_POLICY_VERSION, b"").decode("utf-8")
+    if not policy:
+        raise TrainingInputError(
+            f"training input {path} is unaudited (missing {META_POLICY_VERSION.decode()} metadata); "
+            "materialize a versioned audited dataset with `python -m ipo_radar.data.label_audit --materialize`"
+        )
+    if policy != AUDIT_POLICY_VERSION:
+        raise TrainingInputError(
+            f"training input {path} uses incompatible audit policy {policy!r} (expected {AUDIT_POLICY_VERSION!r}); "
+            "regenerate the audited dataset"
+        )
+
+    schema_ver = raw_meta.get(META_SCHEMA_VERSION, b"").decode("utf-8")
+    if schema_ver != str(DATASET_SCHEMA_VERSION):
+        raise TrainingInputError(
+            f"training input {path} has dataset schema version {schema_ver!r} "
+            f"(expected {str(DATASET_SCHEMA_VERSION)!r}); regenerate the audited dataset"
+        )
+
+    if raw_meta.get(META_GMP_RETIRED, b"").decode("utf-8") != "true":
+        raise TrainingInputError(f"training input {path} lacks GMP-retirement verification metadata")
+
+    file_sha = sha256_file(path)
+    quarantine_ids: set[str] = set()
+    manifest_data: dict[str, Any] | None = None
+    if check_manifest:
+        manifest_path = path.parent / DATASET_MANIFEST_FILENAME
+        if manifest_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise TrainingInputError(f"dataset manifest {manifest_path} is unreadable: {exc}") from exc
+            m_policy = manifest_data.get("audit_policy_version")
+            if m_policy != AUDIT_POLICY_VERSION:
+                raise TrainingInputError(
+                    f"dataset manifest {manifest_path} has audit policy {m_policy!r} "
+                    f"(expected {AUDIT_POLICY_VERSION!r}); regenerate the audited dataset"
+                )
+            m_sha = manifest_data.get("parquet_sha256")
+            if m_sha and m_sha != file_sha:
+                raise TrainingInputError(
+                    f"training input {path} SHA-256 ({file_sha[:12]}) does not match {manifest_path} "
+                    f"({str(m_sha)[:12]}); regenerate the audited dataset"
+                )
+        q_path = path.parent / "label_quarantine.parquet"
+        if q_path.is_file():
+            q_df = pd.read_parquet(q_path, columns=["ipo_id", "open_label_status"])
+            mask = q_df["open_label_status"].astype("string").isin(list(_QUARANTINED_STATUSES))
+            quarantine_ids.update(q_df.loc[mask, "ipo_id"].astype(str).tolist())
+
+    df = pd.read_parquet(path)
+    expected_dhash = raw_meta.get(META_DATA_HASH, b"").decode("utf-8")
+    actual_dhash = compute_data_hash(df)
+    if expected_dhash and expected_dhash != actual_dhash:
+        raise TrainingInputError(
+            f"training input {path} data hash ({actual_dhash}) does not match recorded hash ({expected_dhash}); "
+            "regenerate the audited dataset"
+        )
+    if manifest_data and manifest_data.get("data_hash") and manifest_data["data_hash"] != actual_dhash:
+        raise TrainingInputError(
+            f"training input {path} data hash ({actual_dhash}) does not match manifest ({manifest_data['data_hash']})"
+        )
+
+    validate_training_frame(df, source_label=str(path), quarantine_ids=quarantine_ids)
+    return {
+        "path": str(path),
+        "parquet_sha256": file_sha,
+        "data_hash": actual_dhash,
+        "audit_policy_version": policy,
+        "dataset_schema_version": DATASET_SCHEMA_VERSION,
+        "dataset_version": raw_meta.get(META_DATASET_VERSION, b"").decode("utf-8"),
+        "row_count": int(len(df)),
+        "clean_open_count": int(pd.to_numeric(df["list_open_gain_pct"], errors="coerce").notna().sum()),
+        "verified_flat_count": int((pd.to_numeric(df["list_open_gain_pct"], errors="coerce") == 0.0).sum()),
+    }
+
+
+def load_training_parquet(path: Path, *, check_manifest: bool = True) -> pd.DataFrame:
+    """Validate and load an audited GMP-free Parquet training table."""
+    meta = validate_training_parquet(path, check_manifest=check_manifest)
+    df = pd.read_parquet(path)
+    df.attrs["audit_policy_version"] = meta["audit_policy_version"]
+    df.attrs["data_hash"] = meta["data_hash"]
+    df.attrs["parquet_sha256"] = meta["parquet_sha256"]
+    return df
+
+
+def write_audited_training_parquet(
+    df: pd.DataFrame,
+    out_path: Path,
+    *,
+    audit_summary: dict[str, Any] | None = None,
+    quarantine_df: pd.DataFrame | None = None,
+    raw_inputs_available: bool = False,
+    source_sha256: str | None = None,
+    manifest_path: Path | None = None,
+    also_write_paths: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Write an audited GMP-free training table with Arrow schema metadata and optional manifest."""
+    q_ids: set[str] = set()
+    if quarantine_df is not None and len(quarantine_df):
+        mask = quarantine_df["open_label_status"].astype("string").isin(list(_QUARANTINED_STATUSES))
+        q_ids.update(quarantine_df.loc[mask, "ipo_id"].astype(str).tolist())
+
+    clean_df = df[list(ALL_COLS)].copy()
+    validate_training_frame(clean_df, source_label="audited dataset output", quarantine_ids=q_ids)
+
+    table = pa.Table.from_pandas(clean_df, preserve_index=False)
+    # Round-trip hash matches what pd.read_parquet returns so validate_training_parquet verifies identically.
+    roundtrip_df = table.to_pandas()
+    dhash = compute_data_hash(roundtrip_df)
+    audited_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dataset_version = f"v{DATASET_SCHEMA_VERSION}-{dhash}"
+
+    meta = dict(table.schema.metadata or {})
+    meta.update({
+        META_POLICY_VERSION: AUDIT_POLICY_VERSION.encode("utf-8"),
+        META_SCHEMA_VERSION: str(DATASET_SCHEMA_VERSION).encode("utf-8"),
+        META_DATASET_VERSION: dataset_version.encode("utf-8"),
+        META_DATA_HASH: dhash.encode("utf-8"),
+        META_AUDITED_AT: audited_at.encode("utf-8"),
+        META_RAW_AVAILABLE: (b"true" if raw_inputs_available else b"false"),
+        META_GMP_RETIRED: b"true",
+    })
+    if source_sha256:
+        meta[META_SOURCE_SHA256] = source_sha256.encode("utf-8")
+    tagged_table = table.replace_schema_metadata(meta)
+
+    targets = [Path(out_path), *[Path(p) for p in also_write_paths]]
+    for tgt in targets:
+        _atomic_write_bytes(tgt, lambda tmp: pq.write_table(tagged_table, tmp))
+
+    primary_path = Path(out_path)
+    parquet_sha = sha256_file(primary_path)
+    open_s = pd.to_numeric(roundtrip_df["list_open_gain_pct"], errors="coerce")
+    close_s = pd.to_numeric(roundtrip_df["list_close_gain_pct"], errors="coerce")
+
+    manifest: dict[str, Any] = {
+        "manifest_version": 1,
+        "audit_policy_version": AUDIT_POLICY_VERSION,
+        "dataset_schema_version": DATASET_SCHEMA_VERSION,
+        "dataset_version": dataset_version,
+        "parquet_file": primary_path.name,
+        "parquet_sha256": parquet_sha,
+        "data_hash": dhash,
+        "audited_at_utc": audited_at,
+        "raw_inputs_available": bool(raw_inputs_available),
+        "gmp_retired": True,
+        "source_dataset_sha256": source_sha256,
+        "row_count": int(len(roundtrip_df)),
+        "clean_open_count": int(open_s.notna().sum()),
+        "verified_flat_count": int((open_s == 0.0).sum()),
+        "clean_close_count": int(close_s.notna().sum()),
+        "quarantine_count": int(len(quarantine_df)) if quarantine_df is not None else 0,
+    }
+    if audit_summary is not None:
+        manifest["summary_before_after"] = audit_summary.get("summary_before_after", {})
+
+    if manifest_path is not None:
+        m_path = Path(manifest_path)
+        _atomic_write_bytes(
+            m_path,
+            lambda tmp: tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"),
+        )
+    return manifest
+
+
+def materialize_audited_dataset(
+    source_parquet: Path,
+    out_dir: Path,
+    *,
+    raw_india_available: bool = False,
+    indices_path: Path | None = None,
+    audited_filename: str = AUDITED_IPOS_FILENAME,
+) -> dict[str, Any]:
+    """Audit an existing `ipos.parquet` and materialize versioned, GMP-free audited training artifacts."""
+    from ipo_radar.data import build as B
+
+    source_parquet = Path(source_parquet)
+    out_dir = Path(out_dir)
+    if not source_parquet.is_file():
+        raise FileNotFoundError(f"{source_parquet} is missing")
+
+    source_sha = sha256_file(source_parquet)
+    raw_df = pd.read_parquet(source_parquet)
+    _, audit_df, quarantine_df = audit_processed_ipos(source_parquet, raw_india_available=raw_india_available)
+
+    idx_df = None
+    eff_idx_path = indices_path if indices_path is not None else (source_parquet.parent / "indices.parquet")
+    if eff_idx_path.is_file():
+        idx_df = pd.read_parquet(eff_idx_path)
+
+    india_mask = raw_df["market"].astype(str).isin(["IN_MAIN", "IN_SME"])
+    frames = {
+        "india": raw_df.loc[india_mask].reset_index(drop=True),
+        "global": raw_df.loc[~india_mask].reset_index(drop=True),
+    }
+    built_df, report = B.build_frame(
+        frames,
+        idx_df,
+        label_audit=audit_df,
+        quarantine=quarantine_df,
+        raw_inputs_available=raw_india_available,
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    q_path = out_dir / "label_quarantine.parquet"
+    _atomic_write_bytes(q_path, lambda tmp: report.quarantine.to_parquet(tmp, index=False))
+
+    audited_path = out_dir / audited_filename
+    legacy_path = out_dir / "ipos.parquet"
+    also = (legacy_path,) if audited_path != legacy_path else ()
+    manifest = write_audited_training_parquet(
+        built_df,
+        audited_path,
+        audit_summary=report.label_audit,
+        quarantine_df=report.quarantine,
+        raw_inputs_available=raw_india_available,
+        source_sha256=source_sha,
+        manifest_path=out_dir / DATASET_MANIFEST_FILENAME,
+        also_write_paths=also,
+    )
+
+    cov_text = B.coverage_markdown(built_df, report, datetime.now(timezone.utc))
+    _atomic_write_bytes(out_dir / "COVERAGE.md", lambda tmp: tmp.write_text(cov_text, encoding="utf-8"))
+    _atomic_write_bytes(
+        out_dir / "label_audit.json",
+        lambda tmp: tmp.write_text(json.dumps(report.label_audit, indent=2) + "\n", encoding="utf-8"),
+    )
+    _atomic_write_bytes(
+        out_dir / "LABEL_AUDIT.md",
+        lambda tmp: tmp.write_text(render_label_audit_markdown(report.label_audit), encoding="utf-8"),
+    )
+    return manifest
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     import argparse
 
     from ipo_radar import config
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--ipos", type=Path, default=None, help="Path to ipos.parquet (default config.PROCESSED/ipos.parquet)")
+    parser.add_argument("--ipos", type=Path, default=None, help="Source ipos.parquet (default config.PROCESSED/ipos.parquet)")
     parser.add_argument("--out-md", type=Path, default=None, help="Optional Markdown report destination")
     parser.add_argument("--out-json", type=Path, default=None, help="Optional JSON aggregate audit destination")
     parser.add_argument("--out-quarantine", type=Path, default=None, help="Optional quarantined rows parquet destination")
+    parser.add_argument("--materialize", action="store_true", help="Write versioned audited dataset + manifest into --out-dir")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Destination directory for --materialize (default config.PROCESSED)")
     args = parser.parse_args(argv)
 
     ipos_path = args.ipos or (config.PROCESSED / "ipos.parquet")
     if not ipos_path.exists():
         raise FileNotFoundError(f"{ipos_path} is missing")
     raw_india_ok = (config.RAW / "hf_indian_ipo").exists() and (config.RAW / "kaggle").exists()
+
+    if args.materialize:
+        dest_dir = args.out_dir or config.PROCESSED
+        manifest = materialize_audited_dataset(ipos_path, dest_dir, raw_india_available=raw_india_ok)
+        if args.out_md is not None:
+            args.out_md.parent.mkdir(parents=True, exist_ok=True)
+            args.out_md.write_text((dest_dir / "LABEL_AUDIT.md").read_text(encoding="utf-8"), encoding="utf-8")
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text((dest_dir / "label_audit.json").read_text(encoding="utf-8"), encoding="utf-8")
+        print(
+            f"materialized {manifest['dataset_version']} ({manifest['parquet_file']}, "
+            f"sha256={manifest['parquet_sha256'][:12]}, clean_open={manifest['clean_open_count']}, "
+            f"verified_flat={manifest['verified_flat_count']})"
+        )
+        return
+
     audit, _, quarantine = audit_processed_ipos(ipos_path, raw_india_available=raw_india_ok)
     md = render_label_audit_markdown(audit)
     if args.out_md is not None:

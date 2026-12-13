@@ -11,10 +11,13 @@ Tracks daily authorized live snapshot collection windows, legacy captures, misse
 
 ## Prospective Collection (`v2`, Authorized Live Captures)
 
-- **Status:** **Pending** — prospective v2 collection has not started yet in this offline engineering phase.
-- Once authorized live collection begins (`ipo fetch --no-alerts` / `ipo alerts run-once` on permitted `nse` and `chittorgarh` feeds at `>= 1.0s` per-host interval):
-  1. `live/merge.fetch_all` automatically records snapshot rows and daily `live_snapshot_coverage` entries (`captured`, `extended`, `holiday`, `partial`, `failed`).
-  2. Export immutable dated Parquet + manifest artifacts (`snapshots.export_parquet`) and record daily summary rows below (never commit raw payloads, tokens, or private user paths).
+- **Status:** **Pending** — prospective v2 live collection has not started yet; zero live observations or coverage rows have been fabricated.
+- **Readiness verified (2026-12-12):** Local `$IPO_RADAR_CONFIG/state.sqlite` migrated `v1 -> v2` (`968` legacy rows preserved as `legacy_unknown`), pre-migration backup restore verified, total/partial outage coverage recording verified in `live/merge.py`, and `.venv/bin/python -m ipo_radar.live.snapshots --check-readiness` passes offline.
+- **How authorized collection starts:**
+  1. Re-verify readiness offline: `.venv/bin/python -m ipo_radar.live.snapshots --check-readiness`.
+  2. Start capture on permitted `nse` and `chittorgarh` feeds (`>= 1.0s` per-host interval): `.venv/bin/ipo fetch --no-alerts` (or `.venv/bin/ipo alerts run-once` / `ipo alerts install-timer` when alerts are enabled).
+  3. `live/merge.fetch_state` / `fetch_all` automatically records snapshot rows and daily `live_snapshot_coverage` entries (`captured`, `extended`, `holiday`, `partial`, `failed` including total two-provider outages).
+  4. Export immutable dated Parquet + manifest artifacts (`snapshots.export_parquet`) and record daily summary rows below (never commit raw payloads, tokens, or private user paths).
 
 | Date (IST) | Status | Active Issues | Rows Added | Gaps / Holidays / Extensions | Export Manifest SHA-256 |
 |---|---|---|---|---|---|

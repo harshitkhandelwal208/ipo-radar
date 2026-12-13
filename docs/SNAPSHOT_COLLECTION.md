@@ -107,3 +107,22 @@ print("schema version after restore:", snapshots.schema_version(target))
 print("schema version after migrate:", snapshots.migrate(target))
 PY
 ```
+
+## 5. Dry-Run Readiness Check and Starting Authorized Collection
+
+Before starting live polling, run the offline dry-run readiness check (makes zero network requests and writes no live observations):
+
+```bash
+.venv/bin/python -m ipo_radar.live.snapshots --check-readiness
+```
+
+This verifies:
+1. `$IPO_RADAR_CONFIG/state.sqlite` passes `PRAGMA integrity_check`, is at `schema_version = 2`, and contains `live_snapshot_migrations` and `live_snapshot_coverage`.
+2. The latest backup (`$IPO_RADAR_CONFIG/backups/state.sqlite.*.bak`) passes `PRAGMA integrity_check` and restores + migrates idempotently inside a temporary database.
+3. Permitted live feeds (`nse`, `chittorgarh`) retain `MIN_INTERVAL_S >= 1.0` and bounded timeouts.
+4. The configured training Parquet (`config.IPOS_PARQUET`) passes audited v2 schema, GMP-retirement, and manifest/hash validation.
+
+When authorized prospective collection starts:
+1. Run `.venv/bin/ipo fetch --no-alerts` to record the initial live `v2` snapshot rows and `live_snapshot_coverage` entries (including `failed` coverage rows if one or both providers fail, without overwriting valid cached data).
+2. Optionally inspect `.venv/bin/ipo alerts status` and run `.venv/bin/ipo alerts run-once` (or `.venv/bin/ipo alerts install-timer`) only if phone notifications are configured and desired.
+3. At session close, export an immutable dated Parquet + SHA-256 manifest via `snapshots.export_parquet(...)` and append the daily summary row to `docs/COVERAGE_LEDGER.md`. Never fabricate live observations or commit private tokens/raw provider payloads.

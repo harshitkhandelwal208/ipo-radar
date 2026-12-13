@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ipo_radar import config
+from ipo_radar.data import label_audit as LA
 from ipo_radar.model import features as F
 from ipo_radar.model import metrics
 from ipo_radar.model.design import LOCKED_YEARS, PROTOCOL, SELECTION_YEARS, segment_of
@@ -376,7 +377,11 @@ def _what_it_tells(locked: dict, skill: dict, shown: dict, selection: dict) -> l
 def evaluate(df: pd.DataFrame | None = None, out_path: Path | None = None) -> EvalResult:
     """Write the report from the saved release: the bundle, its selection and latest-block records, and the
     comparison file. Run `python -m ipo_radar.model.release` first."""
-    base = pd.read_parquet(config.IPOS_PARQUET) if df is None else df
+    base = (
+        LA.load_training_parquet(config.IPOS_PARQUET)
+        if df is None
+        else LA.validate_training_frame(df, source_label="evaluate() input")
+    )
     base = base[base["listing_date"].notna()].reset_index(drop=True)
     sel_path, lat_path = config.MODELS / "selection_records.parquet", config.MODELS / "latest_records.parquet"
     if not (sel_path.exists() and lat_path.exists()):

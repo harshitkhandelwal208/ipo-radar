@@ -25,3 +25,6 @@ gui/shoot.mjs
 gui/measure.mjs
 gui/mobileqa.mjs
 gui/mobileqa2.mjs
+
+# CatBoost runtime training logs
+catboost_info/

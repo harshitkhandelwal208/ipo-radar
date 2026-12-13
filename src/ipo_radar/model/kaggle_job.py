@@ -376,10 +376,12 @@ def main():
         manifest = check_inputs(base)
         sys.dont_write_bytecode = True  # the input mount is read-only and must not gain __pycache__ folders
         sys.path.insert(0, str(base / manifest["source_dir"]))
+        from ipo_radar import config as ipo_config
+        from ipo_radar.data import label_audit
         from ipo_radar.model import train, tune
 
-        df = pd.read_parquet(base / "ipos.parquet")
-        df = df.drop(columns=[c for c in df.columns if "gmp" in c.lower()], errors="ignore")
+        ipo_config.INDICES_PARQUET = base / "indices.parquet"
+        df = label_audit.load_training_parquet(base / "ipos.parquet", check_manifest=False)
         indices = pd.read_parquet(base / "indices.parquet")
         log.info("run %s: %d IPO rows, %d index rows", RUN_ID, len(df), len(indices))
         best, trials = tune.search(df, n_trials=PROFILE["n_trials"], seed=PROFILE["seed"],

@@ -106,15 +106,13 @@ def install_stubs_in_process(monkeypatch) -> None:
 
 def make_ipos(n: int = 200, seed: int = 0) -> pd.DataFrame:
     """Synthetic IPO table with every schema column (missing = NaN), as features.design expects. Gains depend on
-    GMP and subscription, with some missing values and noise. Markets cycle so every stage sees several."""
-    from ipo_radar.schema import ALL_COLS
+    subscription, with some missing values and noise. Markets cycle so every stage sees several."""
+    from ipo_radar.schema import ALL_COLS, DATE_COLS, ID_COLS
 
     rng = np.random.default_rng(seed)
     days = rng.integers(0, 5 * 365, n)
-    gmp = rng.normal(20, 15, n)
-    gmp[rng.random(n) < 0.2] = np.nan
     sub = rng.lognormal(0, 1, n)
-    gain = 0.4 * np.nan_to_num(gmp) + 5 * np.log(sub) + rng.normal(0, 10, n)
+    gain = 5 * np.log(sub) + rng.normal(0, 10, n)
     gain[rng.random(n) < 0.05] = np.nan
     listing = pd.Timestamp("2019-01-01") + pd.to_timedelta(days, unit="D")
     markets = np.array(["IN_MAIN", "IN_SME", "US", "HK"])[np.arange(n) % 4]
@@ -131,21 +129,32 @@ def make_ipos(n: int = 200, seed: int = 0) -> pd.DataFrame:
     df["sub_total"] = sub
     df["sub_qib"] = sub * 0.5
     df["sub_retail"] = sub * 1.5
-    df["gmp_pct_last"] = gmp
     df["issue_size_m"] = rng.lognormal(4, 1, n)
     df["issue_price"] = rng.uniform(50, 500, n)
     df["price_low"] = df["issue_price"] * 0.95
     df["price_high"] = df["issue_price"] * 1.05
     df["fresh_issue_pct"] = rng.uniform(0, 100, n)
     df["lot_size"] = 100.0
-    return df
+    df["n_missing_core"] = 0
+    for col in ALL_COLS:
+        if col in ID_COLS + ["currency", "source", "source_url"]:
+            df[col] = df[col].astype("string")
+        elif col in DATE_COLS:
+            df[col] = pd.to_datetime(df[col]).astype("datetime64[ns]")
+        elif col == "n_missing_core":
+            df[col] = df[col].astype("int64")
+        else:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+    return df[ALL_COLS]
 
 
 def write_inputs(folder: Path, n: int = 200, seed: int = 0) -> tuple[Path, Path]:
+    from ipo_radar.data.label_audit import write_audited_training_parquet
+
     folder.mkdir(parents=True, exist_ok=True)
     ipos = folder / "ipos.parquet"
     indices = folder / "indices.parquet"
-    make_ipos(n, seed).to_parquet(ipos)
+    write_audited_training_parquet(make_ipos(n, seed), ipos)
     pd.DataFrame({"date": pd.date_range("2019-01-01", periods=30, freq="D"), "symbol": "NIFTY50",
                   "close": np.linspace(100, 110, 30)}).to_parquet(indices)
     return ipos, indices

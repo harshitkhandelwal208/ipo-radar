@@ -106,8 +106,10 @@ def run_release(new_df: pd.DataFrame, previous_df: pd.DataFrame, out_dir: Path =
 
 
 def main() -> None:
+    from ipo_radar.data import label_audit as LA
+
     previous = pd.read_parquet(PREVIOUS_DATA)
-    new = pd.read_parquet(config.IPOS_PARQUET)
+    new = LA.load_training_parquet(config.IPOS_PARQUET)
     result = run_release(new, previous)
     print(f"bundle {result['bundle_version']}; parameters {result['parameters']['decision']}; "
           f"shrink {result['shrink']['weights']}")

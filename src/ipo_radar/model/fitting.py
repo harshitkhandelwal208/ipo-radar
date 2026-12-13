@@ -99,8 +99,9 @@ def inner_oof(rows: pd.DataFrame, stage: str, vocab: F.Vocab, spec: Design, seed
         tr, te = o[years < block], o[years == block]
         if len(tr) < MIN_BLOCK_TRAIN or te.empty:
             continue
-        Xtr, ytr = F.design(tr, stage, vocab), tr[F.TARGET_OPEN].to_numpy(float)
-        Xte, yte = F.design(te, stage, vocab), te[F.TARGET_OPEN].to_numpy(float)
+        inner_vocab = F.fit_vocab(tr)
+        Xtr, ytr = F.design(tr, stage, inner_vocab), tr[F.TARGET_OPEN].to_numpy(float)
+        Xte, yte = F.design(te, stage, inner_vocab), te[F.TARGET_OPEN].to_numpy(float)
         acc = np.zeros((len(te), 4))
         for seed in seeds:
             m = _fit_members(Xtr, F.to_model_scale(ytr), (ytr > 0).astype(int), None, None, mono, seed, quick, params)

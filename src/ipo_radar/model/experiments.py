@@ -59,6 +59,9 @@ def _coverage_gap(summary: dict) -> float:
 
 
 def run(base: pd.DataFrame, seeds=(SEED,), quick: bool = False, out: Path | None = None) -> dict:
+    from ipo_radar.data import label_audit as LA
+
+    base = LA.validate_training_frame(base, source_label="experiments.run() input")
     out = out or config.MODELS / "experiments.json"
     steps: list[dict] = []
     spec = Design()
@@ -135,7 +138,9 @@ def record_leak_fix(base: pd.DataFrame, seeds=(SEED,), quick: bool = False, out:
 
 
 def main() -> None:
-    base = pd.read_parquet(config.IPOS_PARQUET)
+    from ipo_radar.data import label_audit as LA
+
+    base = LA.load_training_parquet(config.IPOS_PARQUET)
     base = base[base["listing_date"].notna()].reset_index(drop=True)
     result = run(base)
     for step in result["steps"]:

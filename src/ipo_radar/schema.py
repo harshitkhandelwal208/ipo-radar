@@ -7,10 +7,35 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import Any
+
+CONTRACT_VERSION = 2
 
 # ---- markets -------------------------------------------------------------------------------------
 # Market codes. `segment` distinguishes India main board from SME (they behave very differently).
 MARKETS = ("IN_MAIN", "IN_SME", "US", "HK", "OTHER")
+
+# ---- field precedence (Milestone 2 source authority) ---------------------------------------------
+FIELD_PRECEDENCE: dict[str, tuple[str, ...]] = {
+    "company": ("nse", "chittorgarh"),
+    "symbol": ("nse", "chittorgarh"),
+    "exchange": ("nse", "chittorgarh"),
+    "exchange_id": ("nse", "chittorgarh"),
+    "market": ("nse", "chittorgarh"),  # Chittorgarh fills segment when NSE omits IN_MAIN vs IN_SME
+    "open_date": ("nse", "chittorgarh"),
+    "close_date": ("nse", "chittorgarh"),
+    "allotment_date": ("nse", "chittorgarh"),
+    "listing_date": ("nse", "chittorgarh"),
+    "price_low": ("nse", "chittorgarh"),
+    "price_high": ("nse", "chittorgarh"),
+    "issue_price": ("nse", "chittorgarh"),
+    "lot_size": ("nse", "chittorgarh"),
+    "issue_size_m": ("nse", "chittorgarh"),
+    "fresh_issue_pct": ("nse", "chittorgarh"),
+    "sub": ("nse", "chittorgarh"),  # Exchange wins when both report; mismatches flagged as warnings
+    "sub_by_day": ("chittorgarh", "own snapshot"),
+    "listing": ("nse", "chittorgarh"),
+}
 
 # ---- historical table: one row per IPO (data/processed/ipos.parquet) --------------------------------
 ID_COLS = ["ipo_id", "market", "country", "exchange", "company", "symbol", "sector"]
@@ -78,13 +103,14 @@ class LiveIPO:
     listing: dict[str, float] = field(default_factory=dict)     # once listed: open/high/low/close price
     warnings: list[str] = field(default_factory=list)           # e.g. "price_high disagree: nse 100 vs chittorgarh 105"
     sources: list[str] = field(default_factory=list)
+    provenance: dict[str, str] = field(default_factory=dict, kw_only=True)
 
 
 # ---- model I/O ------------------------------------------------------------------------------------
 @dataclass
 class Prediction:
     ipo_id: str
-    as_of: str                       # 'pre_open' | 'day1' | 'day2' | 'close'
+    as_of: str                       # 'pre_open' | 'day1' | 'day2' | 'close' (original model stage)
     open_gain_pct_p10: float
     open_gain_pct_p50: float
     open_gain_pct_p90: float
@@ -94,3 +120,112 @@ class Prediction:
     model_version: str
     reliable: bool                   # False when the inputs fall outside what the model saw in training
     caveats: list[str]
+    requested_as_of: str | None = None
+    is_reused_estimate: bool = False
+    source_stage: str | None = None
+
+
+# ---- versioned backend/client contracts (Milestone 2) --------------------------------------------
+@dataclass
+class CacheStatus:
+    state: str = "unknown"             # fresh | live | partial | stale | unavailable
+    mode: str = "cache"                # cache | refresh | snapshot | stale_fallback | error
+    stale: bool = False
+    age_seconds: float | None = None
+    fetched_at: str | None = None
+    stale_reason: str | None = None
+    cache_schema_version: int = CONTRACT_VERSION
+
+
+@dataclass
+class SourceTelemetry:
+    name: str
+    state: str                         # ok | down | unknown
+    ok: bool | None = None
+    latency_ms: float | None = None
+    detail: str = ""
+    fix: str | None = None
+    last_success: str | None = None
+    row_count: int | None = None
+    parser_failures: int = 0
+
+
+@dataclass
+class ModelStatus:
+    available: bool
+    status: str                        # ready | partial | missing | incompatible | error | skipped
+    version: str | None = None
+    trained_at: str | None = None
+    n_rows: int | None = None
+    reason: str | None = None
+    message: str | None = None
+    unused_stages: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class AliasQuarantine:
+    source: str
+    candidate_company: str
+    candidate_symbol: str
+    candidate_market: str
+    open_date: str | None
+    matching_targets: list[dict[str, str]]
+    reason: str
+
+
+@dataclass
+class TimelineContract:
+    contract_version: int
+    schema_version: int
+    ipo_id: str
+    company: str
+    symbol: str
+    market: str
+    status: str
+    reading_count: int
+    readings: list[dict[str, Any]]
+    coverage_gaps: list[dict[str, Any]]
+    stale: bool
+    age_seconds: float | None
+    source: str
+    generated_at: str
+
+
+_CONTRACT_KEYS: dict[str, tuple[str, ...]] = {
+    "list": ("schema_version", "contract_version", "fetched_at", "sources", "model", "model_status", "cache", "ipos", "diagnostics"),
+    "detail": ("contract_version", "schema_version", "ipo_id", "company", "market", "status", "issue", "subs", "sources", "provenance"),
+    "timeline": ("contract_version", "schema_version", "ipo_id", "company", "reading_count", "readings", "coverage_gaps", "stale", "generated_at"),
+    "health": ("contract_version", "schema_version", "ok", "checks", "sources", "diagnostics"),
+    "model": ("contract_version", "schema_version", "available", "status", "version", "trained_at", "n_rows", "reason", "message", "unused_stages"),
+}
+
+
+def _contains_gmp_key(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_contains_gmp_key(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if "gmp" in str(key).lower():
+                return True
+            if _contains_gmp_key(item):
+                return True
+    return False
+
+
+def validate_contract(payload: dict[str, Any], kind: str) -> list[str]:
+    """Return contract violation descriptions; an empty list means valid version-2 output."""
+    errors: list[str] = []
+    if kind not in _CONTRACT_KEYS:
+        return [f"unknown contract kind: {kind!r}"]
+    if not isinstance(payload, dict):
+        return ["payload must be a JSON object"]
+    if payload.get("schema_version") != CONTRACT_VERSION:
+        errors.append(f"schema_version must be {CONTRACT_VERSION}, got {payload.get('schema_version')!r}")
+    if payload.get("contract_version") != CONTRACT_VERSION:
+        errors.append(f"contract_version must be {CONTRACT_VERSION}, got {payload.get('contract_version')!r}")
+    for key in _CONTRACT_KEYS[kind]:
+        if key not in payload:
+            errors.append(f"missing required key {key!r} for {kind} contract")
+    if _contains_gmp_key(payload):
+        errors.append("retired GMP field present in payload")
+    return errors

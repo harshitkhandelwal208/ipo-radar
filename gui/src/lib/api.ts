@@ -75,18 +75,47 @@ export interface SourceState {
   name: string;
   state: string;
   detail: string;
+  ok?: boolean | null;
+  latency_ms?: number | null;
+  row_count?: number | null;
+  parser_failures?: number;
+}
+
+export interface CacheState {
+  state: string;
+  mode: string;
+  stale: boolean;
+  age_seconds: number | null;
+  fetched_at: string | null;
+  stale_reason: string | null;
+  cache_schema_version?: number;
+}
+
+export interface ModelAvailability {
+  available: boolean;
+  status: string;
+  version: string | null;
+  trained_at: string | null;
+  n_rows: number | null;
+  reason: string | null;
+  message: string | null;
+  unused_stages: Record<string, string>;
 }
 
 export interface Dashboard {
+  contract_version?: number;
   schema_version?: number;
   cache_version?: number;
   fetched_at: string;
   sources: SourceState[];
   model: { message: string | null; version: string | null };
+  model_status?: ModelAvailability;
+  cache?: CacheState;
+  diagnostics?: Record<string, unknown>;
   history_note: string | null;
   ipos: Ipo[];
   alerts: unknown;
-  mode?: "cache" | "refresh" | "snapshot";
+  mode?: "cache" | "refresh" | "snapshot" | "stale_fallback";
 }
 
 export interface HistoryRow {

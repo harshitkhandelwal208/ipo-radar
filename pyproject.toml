@@ -11,6 +11,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 dev = ["pytest>=8", "optuna>=3.6", "shap>=0.45", "huggingface_hub>=0.23"]
+research = ["catboost>=1.2", "xgboost>=2.1"]
 [project.scripts]
 ipo = "ipo_radar.cli.app:app"
 [build-system]

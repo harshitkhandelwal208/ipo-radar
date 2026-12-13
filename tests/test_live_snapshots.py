@@ -427,3 +427,30 @@ def test_parsers_and_fetch_all_populate_exchange_and_source_time_provenance(monk
     assert events[0]["source_time"] is not None
     cov = snapshots.read_coverage()
     assert cov and cov[0]["ipo_id"] == "hd fire protect"
+
+
+def test_collection_readiness_dry_run_verifies_db_backup_and_dataset_without_network(tmp_path, monkeypatch):
+    from ipo_radar.data.label_audit import write_audited_training_parquet
+    from ipo_radar.live import _http
+    from model_synth import make_ipos
+
+    monkeypatch.setattr(_http, "MIN_INTERVAL_S", 1.0)
+    db = tmp_path / "state.sqlite"
+    bak_dir = tmp_path / "backups"
+    bak_dir.mkdir()
+    _create_v1_db(db)
+    bak = bak_dir / "state.sqlite.pre.bak"
+    with sqlite3.connect(db) as src, sqlite3.connect(bak) as dst:
+        src.backup(dst)
+    assert snapshots.migrate(db) == 2
+
+    ipos_path = tmp_path / "ipos.audited-v2.parquet"
+    write_audited_training_parquet(make_ipos(n_per_year=10, years=[2024, 2025], seed=1), ipos_path)
+
+    report = snapshots.check_collection_readiness(db_path=db, backup_dir=bak_dir, ipos_path=ipos_path)
+    assert report["ready"] is True, report["checks"]
+    assert report["dry_run"] is True and report["network_calls"] == 0
+    assert report["live_collection_started"] is False
+    assert report["snapshot_stats"]["schema_version"] == 2
+    assert report["snapshot_stats"]["coverage_rows"] == 0
+    assert all(c["ok"] for c in report["checks"])

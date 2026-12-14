@@ -906,6 +906,10 @@ def write_audited_training_parquet(
     clean_df = df[list(ALL_COLS)].copy()
     validate_training_frame(clean_df, source_label="audited dataset output", quarantine_ids=q_ids)
 
+    # Parquet promotes second-resolution timestamps to milliseconds on disk.
+    for column in clean_df.select_dtypes(include=["datetime", "datetimetz"]):
+        if clean_df[column].dt.unit == "s":
+            clean_df[column] = clean_df[column].dt.as_unit("ms")
     table = pa.Table.from_pandas(clean_df, preserve_index=False)
     # Round-trip hash matches what pd.read_parquet returns so validate_training_parquet verifies identically.
     roundtrip_df = table.to_pandas()

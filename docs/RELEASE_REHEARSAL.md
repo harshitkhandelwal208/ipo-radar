@@ -32,8 +32,8 @@ The output contains `result.json`, `demo.json`, `toy-training.json`,
 `source-manifest.json`, `source-export.zip`, the clean source, wheel and disposable venv.
 Build artifacts are confined to a separate `build-source` directory. These remain
 private local artifacts and are not uploaded by CI. `clean-wheel.yml` defines the
-same fresh-install check on Linux and Windows, Python 3.12. Windows execution is
-pending CI; a Linux run cannot establish Windows compatibility.
+same fresh-install check on Linux and Windows, Python 3.12. Both platforms passed the
+[RC2 wheel checks](https://github.com/darshan-200710/ipo-radar/actions/runs/49337462280).
 
 ## Observed execution, 2026-12-14
 
@@ -41,4 +41,3 @@ The initial `/tmp/ipo-release-rehearsal-20261214-a` attempt failed before buildi
 the repository venv lacked `setuptools.build_meta`. Installing `setuptools` and
 `wheel` with the command above resolved that prerequisite. Rehearsal B (`/tmp/ipo-release-rehearsal-20261214-b`) passed all Linux checks
 with 125 exported files. Its toy held-out MSE was `6.730479904381413e-07`.
-A final run below includes the completed release guides and clean source archive.

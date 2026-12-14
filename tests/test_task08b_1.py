@@ -658,6 +658,7 @@ def test_accelerated_offline_simulation_and_cli_commands(tmp_path: Path, monkeyp
     monkeypatch.setattr(config, "STATE_DB", iso_cfg / "state.sqlite")
     monkeypatch.setattr(config, "LIVE_CACHE", iso_cfg / "live-cache")
 
+    monkeypatch.setattr(config, "IPOS_PARQUET", iso_cfg / "absent.parquet")
     sim = SIM.run_offline_simulation(days=10, bundle_dir=tmp_path / "nonexistent_fallback_synth", verify=True)
     assert sim["verification"]["all_passed"] is True, f"failed checks: {sim['verification']['failed_checks']}"
     assert sim["virtual_days_simulated"] >= 10

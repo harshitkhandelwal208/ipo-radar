@@ -19,8 +19,8 @@ The completed Linux rehearsal is in the local user data directory under `ipo-rad
 
 Windows execution and five real user walkthroughs remain pending. The source distribution omits the GUI, tests, private datasets and trained weights. This package cannot be presented as the full development repository or a qualified forecasting product.
 
-The collector is currently inactive. Genuine prospective model validation and primary operational soak remain incomplete. Earlier work cannot substitute for elapsed collection time and reconciled outcomes.
+See [NSE service operations](TASK_09D_NSE.md) for current installation and runtime checks. Genuine prospective model validation and primary operational soak remain incomplete. Earlier work cannot substitute for elapsed collection time and reconciled outcomes.
 
 The final fit completed in about five seconds on CPU. Kaggle GPU is unnecessary for this dataset, these models and packaging. Evaluate remote GPU only if a measured future workload exceeds local memory or acceptable runtime and the inputs are permitted for upload.
 
-Public publication remains pending final platform and distribution review. No public tag or uploaded release has been created by this delivery.
+The [first prerelease](https://github.com/darshan-200710/ipo-radar/releases/tag/v0.2.0-rc.1) is public. The hashes above describe an earlier local rehearsal. Use the checksums attached to each GitHub release for downloads.

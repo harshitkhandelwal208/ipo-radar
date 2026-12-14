@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import platform
-import resource
 import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -18,6 +17,7 @@ from pathlib import Path
 from time import perf_counter
 
 from ipo_radar.live import observation_store as store
+from ipo_radar.model.process_metrics import peak_rss_mb
 
 NOW = datetime(2026, 12, 14, 7, tzinfo=timezone.utc)
 BASE = NOW - timedelta(days=30)
@@ -117,7 +117,7 @@ def benchmark(sizes: list[int], batch_size: int, single_count: int) -> dict:
                 "status_seconds": status_seconds, "status_row_count": status["row_count"],
                 "verify_seconds": verify_seconds, "verified": integrity["verified"],
                 **footprint(db), "query_plans": query_plans,
-                "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                "process_peak_rss_kib": peak_rss_mb() * 1024,
             })
     return report
 

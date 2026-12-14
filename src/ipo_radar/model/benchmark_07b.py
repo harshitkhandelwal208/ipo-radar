@@ -14,7 +14,6 @@ import json
 import math
 import os
 import platform
-import resource
 import time
 import tracemalloc
 from collections.abc import Sequence
@@ -32,6 +31,7 @@ from sklearn.linear_model import ElasticNet, QuantileRegressor, Ridge
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 
+from ipo_radar.model.process_metrics import peak_rss_mb as measure_peak_rss_mb
 from ipo_radar import config
 from ipo_radar.data import label_audit as LA
 from ipo_radar.model import baselines as BL, cutoffs, feature_groups as FG, features as F, registry, walkforward as W
@@ -685,7 +685,7 @@ def evaluate_experiment(
             frames.append(pl)
 
     runtime_s = round(time.perf_counter() - t0, 4)
-    peak_rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
+    peak_rss_mb = measure_peak_rss_mb()
 
     df_out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     run_meta = {

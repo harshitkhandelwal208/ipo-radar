@@ -198,11 +198,11 @@ def test_live_compatible_features_with_nse_chittorgarh_and_replay():
         assert col not in f6_live
     registry.validate_stage_eligibility("close", f6_live)
 
-    html = Path(config.ROOT / "data/raw/chittorgarh/ipo_ajwa-projects-ipo_2761.html").read_text(errors="replace")
+    html = (Path(__file__).parent / "fixtures/live/chittorgarh_tonbo_open.html").read_text(errors="replace")
     ipo = chittorgarh.parse_detail(html)
     nse_bids = nse.parse_bid_details(
-        json.loads(Path(config.ROOT / "data/raw/nse/bid-BCSSL.json").read_text()),
-        "AJWA",
+        json.loads((Path(__file__).parent / "fixtures/live/nse_bid_details_tonbo.json").read_text()),
+        "TONBO",
         datetime.now(timezone.utc),
     )
     ipo.sub.update(nse_bids)

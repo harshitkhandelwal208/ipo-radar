@@ -2,30 +2,34 @@
 
 [Implementation plan](docs/IMPLEMENTATION_PLAN.md)
 
-ipo-radar is a personal command-line tool for Indian IPOs. It shows live subscription and dates, estimates listing-day gains with a model trained on past IPOs from several markets, and can send phone alerts. It is one command, `ipo`.
+IPO Radar tracks Indian IPOs and compares demand with earlier listings. Run the synthetic demo with Python 3.12 or later. No account, model weights, or private dataset is needed for the demo.
 
 ## What it is
 
 - **Live tracker (India only).** Subscription by category (QIB, NII/HNI with sNII and bNII where reported, retail, employee, shareholder, total), dates, price band and lot size. Grey-market premium (GMP) collection, features, model blending, alerts, and display fields have been retired end-to-end.
-- **Listing-gain model.** A LightGBM quantile model trained on the history table: 4,933 IPOs (IN_MAIN 1,029, IN_SME 1,758, US 1,721, HK 323, OTHER 102). Active schema v2 gives a 10th, 50th and 90th percentile estimate across four active bidding stages (`pre_open`, `day1`, `day2`, `close`) as subscription data arrives; the historical `pre_listing` stage and legacy v1 GMP bundles (`models/bundle.joblib`) are refused before inference.
+- **Model research.** The [model card](docs/MODEL_CARD.md) describes the private experiments and their limitations. No forecast has qualified for release.
 - **Phone alerts.** Sent through ntfy.sh (a free app, no account) or a Telegram bot. Alerts are de-duplicated locally.
 - **One CLI.** `ipo`. The subcommands are listed under Quick start.
 
 ## Status
 
-Version 0.1.0 (unreleased GMP-retirement and prospective-snapshot changes on `main`). The data layout, the CLI and the model may change before 1.0. The project is built for one user on a personal machine, with free tools only and no paid APIs.
+The [release candidates](https://github.com/darshan-200710/ipo-radar/releases) include a Python wheel and a curated Python source archive. The development checkout also includes the GUI, tests and historical artifacts. For a first installation, download the wheel and use a fresh environment.
 
 ## Not investment advice
 
-This is not investment advice. The output is a statistical estimate from a small history of IPOs, and on recent data the model does not beat a simple median at every stage (see Model). Do not apply for, buy or sell an IPO on the strength of this tool alone.
+Historical returns describe past listings. The [chronological benchmark](docs/TASK_09B.md) found no reliable improvement over the rolling median.
 
 ## Install
 
-Requires Python 3.12 or newer.
+Use the downloaded wheel from its containing directory. The following example uses a POSIX shell. On Windows use the Python executable under `.venv\Scripts` and run `.venv\Scripts\ipo.exe research demo --json`. Continuous observation scheduling currently requires POSIX locks.
 
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install ipo_radar-0.2.0rc2-py3-none-any.whl
+.venv/bin/ipo research demo --json
 ```
-python -m venv .venv && .venv/bin/pip install -e ".[dev]"
-```
+
+For development, clone this repository and install with `.venv/bin/python -m pip install -e ".[dev]"`. See [Contributing](CONTRIBUTING.md) and the [roadmap](docs/POST_RC_ROADMAP.md).
 
 The `dev` extra adds pytest, optuna and huggingface_hub, used by the tests, the model search and the HuggingFace data download. It also lists shap, which the code does not import.
 
@@ -40,7 +44,7 @@ Every command below is taken from `ipo --help` and the help of each subcommand.
 Dashboard and analysis:
 
 ```
-.venv/bin/ipo fetch --no-alerts       # refresh active live sources, predict, show the dashboard
+.venv/bin/ipo fetch --no-alerts       # refresh live sources and show the dashboard
 .venv/bin/ipo live                    # the dashboard from the cache (goes to the network if the cache is over 5 minutes old)
 .venv/bin/ipo show <name-or-symbol>   # detailed analysis of one IPO
 .venv/bin/ipo history --market in_main --sort gain --limit 20
@@ -105,7 +109,7 @@ The monitor opens from the last valid version-2 snapshot (`gui/.cache/dashboard.
 
 The repository preserves earlier release artifacts under `models/` and fixtures under `tests/fixtures/` separately for historical audit; active pipelines ignore legacy GMP fields and refuse pre-v2 model bundles (`models/bundle.joblib`).
 
-## Model
+## Archived model research
 
 The model estimates the listing-day open gain (the figures below summarize the **historical 0.1.0 benchmark** recorded before GMP retirement). It is trained on the history table, with one model per segment: IN_MAIN (India mainboard), IN_SME (India SME) and GLOBAL (US, HK and OTHER). Active v2 training and inference exclude GMP and the `pre_listing` stage; fresh GMP-free evaluation is pending Tasks 04–07.
 
@@ -157,7 +161,6 @@ Descriptive statistics from the archived 0.1.0 table are preserved unmodified in
 - **No valuation or financial inputs at serving time.** The live feed carries no valuation or financial ratios, so those model inputs are missing when the tool runs.
 - **The interval is too wide on recent data.** On 2025-2026 the p10-p90 band held 94-95% of outcomes against a target of 80%. The width was fitted on 2022-2024 and does not transfer.
 - **The probability of opening above the issue price is weakly informative.** AUC on 2025-2026 runs from 0.46 to 0.64 in the archived 0.1.0 evaluation.
-- **Use it for the size of the typical move, not its direction.**
 - **No live US or HK source.** The live tracker covers India only.
 
 ## Security note

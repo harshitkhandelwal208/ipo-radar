@@ -6,7 +6,6 @@ import json
 import math
 import os
 import platform
-import resource
 import tempfile
 import time
 from collections.abc import Sequence
@@ -17,6 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ipo_radar.model.process_metrics import peak_rss_mb as measure_peak_rss_mb
 from ipo_radar import config
 from ipo_radar.data import label_audit as LA
 from ipo_radar.model import (
@@ -315,7 +315,7 @@ def run_inference_stress_suite(
         "latency_ms": 0.0,
     })
 
-    peak_rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
+    peak_rss_mb = measure_peak_rss_mb()
     return {
         "n_scenarios_total": len(scenario_rows),
         "n_scenarios_passed": n_passed,

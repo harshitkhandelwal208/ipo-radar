@@ -1,7 +1,10 @@
 """Private observation polling only; no experiment, forecast, alert or promotion paths."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: read-only commands and imports remain available.
+    fcntl = None
 import json
 import itertools
 import math
@@ -25,7 +28,13 @@ def _root(config_dir: Path | None) -> Path:
     return Path(config_dir) if config_dir is not None else config.CONFIG_DIR
 
 
+def _require_posix_locking() -> None:
+    if fcntl is None:
+        raise RuntimeError("Observation scheduler locking requires POSIX flock; unavailable on this platform")
+
+
 def _open(path: Path, flags: int) -> int:
+    _require_posix_locking()
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
 
 
@@ -81,6 +90,7 @@ def run_scheduler(*, live: bool = False, provider: str = "all", config_dir: Path
     The persistent flock inode is deliberately never unlinked, preventing restart
     races. Each collection additionally acquires the shared primary runtime lock.
     """
+    _require_posix_locking()
     if not live:
         raise ValueError("observation polling requires explicit --live")
     if provider not in {"nse", "chittorgarh", "all"}:

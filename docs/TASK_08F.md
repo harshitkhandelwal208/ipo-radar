@@ -1,6 +1,6 @@
 # Task 08F — Operator-Led Start Preparation: Offline Activation Preflight & Runbook (`TASK_08F.md`)
 
-> **Preflight Version:** `08f-activation-preflight-v1`  
+> **Preflight Version:** `08f-activation-preflight-v1`
 > **Live Activation Status:** **BLOCKED / PENDING EXPLICIT OPERATOR EXECUTION** (`preflight_status: "blocked"`, `ready_for_operator_activation: false`, `network_calls: 0`, `storage_initialized: false`). Zero genuine prospective forecasts or outcomes exist, and no live collection, experiment creation/activation, or operational soak was started.
 
 ---

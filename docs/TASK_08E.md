@@ -1,6 +1,6 @@
 # Task 08E — Governance and Checkpoint Review Tooling (`TASK_08E.md`)
 
-> **Contract Version:** `08e-prospective-governance-v1`  
+> **Contract Version:** `08e-prospective-governance-v1`
 > **Live Prospective Cohort Status:** Empty / inactive (`research_ledger.sqlite` does not exist; `storage_initialized: false`; zero genuine prospective forecasts or outcomes exist). Genuine prospective evaluation remains **blocked** until authorized live collection and outcome reconciliation populate genuine prospective records.
 
 ---

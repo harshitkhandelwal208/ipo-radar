@@ -1,6 +1,6 @@
 # Live Activation & Operator Runbook (`LIVE_ACTIVATION.md`)
 
-> **Status (`2026-12-14`):** **ENGINEERING & OFFLINE PREFLIGHT COMPLETE — LIVE ACTIVATION PENDING.**  
+> **Status (`2026-12-14`):** **ENGINEERING & OFFLINE PREFLIGHT COMPLETE — LIVE ACTIVATION PENDING.**
 > All Task 08A–08F offline preparation, monitoring, governance, and preflight checks are implemented. Nothing in this runbook activates automatically; every mutating or live-network step requires explicit operator execution and result inspection before advancing.
 
 ---

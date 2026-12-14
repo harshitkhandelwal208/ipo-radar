@@ -776,4 +776,3 @@ def test_verified_flat_and_bse_native_observation_store(tmp_path: Path, live_iso
         indices=indices,
     )
     assert rep_c.eligible_unique_ipos == 0
-

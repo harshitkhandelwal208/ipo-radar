@@ -1,7 +1,7 @@
 # Exchange-Native Data Quality Audit Report (Task 09A.5)
 
-> **Engine:** [`audit_quality`](../src/ipo_radar/data/exchange_native/quality.py) & [`audit_quality_with_quarantines`](../src/ipo_radar/data/exchange_native/quality.py)  
-> **Regression Suite:** [`tests/test_task09a_quality_leakage.py`](../tests/test_task09a_quality_leakage.py)  
+> **Engine:** [`audit_quality`](../src/ipo_radar/data/exchange_native/quality.py) & [`audit_quality_with_quarantines`](../src/ipo_radar/data/exchange_native/quality.py)
+> **Regression Suite:** [`tests/test_task09a_quality_leakage.py`](../tests/test_task09a_quality_leakage.py)
 > **Audit Policy & Scope:** Read-only offline audit across `reconstruct_historical_evidence()` (`data/processed/ipos.audited-v2.parquet`, `label_quarantine.parquet`, `$IPO_RADAR_CONFIG/state.sqlite`) reconciled against `reconcile_identities()` (`schema_version=09a-exchange-native-v1`, `audit_policy_version=task04.1-v2`, zero network calls, zero scaler/imputer fitting, zero extreme-return stripping).
 
 ---

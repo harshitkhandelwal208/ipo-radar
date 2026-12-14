@@ -802,4 +802,3 @@ def test_leakage_blocks_label_diagnostic_columns_and_px_open_alias_in_dataframe(
     assert "canonical_ipo_id" in res.prohibited_columns_detected
     assert "list_open_gain_pct" in res.prohibited_columns_detected
     assert any(v["code"] == "exact_target_alias" and v["feature"] == "hidden_open_px_copy" for v in res.violations)
-

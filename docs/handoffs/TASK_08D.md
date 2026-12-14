@@ -1,8 +1,8 @@
 # Task 08D Handoff — Prospective Model Performance Monitoring
 
-**Date:** 2026-12-14  
-**Monitoring Version:** `08d-prospective-monitoring-v1`  
-**Task Scope:** Read-only monitoring and aggregate-only reporting layer over the prospective experiment registry, immutable shadow forecast ledger, and immutable listing outcome ledger; pure statistical evaluation & minimum-sample guards; reproducible `as_of_utc` and outcome-revision reporting; private `ipo research monitor` CLI; deterministic synthetic test suite; and documentation.  
+**Date:** 2026-12-14
+**Monitoring Version:** `08d-prospective-monitoring-v1`
+**Task Scope:** Read-only monitoring and aggregate-only reporting layer over the prospective experiment registry, immutable shadow forecast ledger, and immutable listing outcome ledger; pure statistical evaluation & minimum-sample guards; reproducible `as_of_utc` and outcome-revision reporting; private `ipo research monitor` CLI; deterministic synthetic test suite; and documentation.
 **Genuine Prospective Cohort Status:** **Empty (`genuine_prospective_records_present: false`, `research_ledger.exists: false`, `live_collection_started: false`).** Zero genuine prospective forecasts or outcomes exist; zero live collection, experiment activations, or promotion decisions were performed.
 
 ---

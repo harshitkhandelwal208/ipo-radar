@@ -1,7 +1,7 @@
 # Task 09A.2 — Offline Identity Reconciliation Report (`IDENTITY_RECONCILIATION_REPORT.md`)
 
-> **Engine:** [`reconcile_identities`](../src/ipo_radar/data/exchange_native/identity.py)  
-> **Regression Suite:** [`tests/test_task09a_identity.py`](../tests/test_task09a_identity.py) (`9 passed in 0.28s`)  
+> **Engine:** [`reconcile_identities`](../src/ipo_radar/data/exchange_native/identity.py)
+> **Regression Suite:** [`tests/test_task09a_identity.py`](../tests/test_task09a_identity.py) (`9 passed in 0.28s`)
 > **Audit Scope:** Read-only offline reconciliation across `data/processed/ipos.audited-v2.parquet` (India rows), `tests/fixtures/live`, `data/raw/{nse,chittorgarh}`, and `$IPO_RADAR_CONFIG/state.sqlite` (zero network calls, zero protected artifact writes).
 
 ---

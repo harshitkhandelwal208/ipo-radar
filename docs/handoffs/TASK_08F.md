@@ -1,8 +1,8 @@
 # Task 08F Handoff — Operator-Led Start Preparation (Runbook & Offline Activation Preflight)
 
-**Date:** 2026-12-14  
-**Preflight Version:** `08f-activation-preflight-v1`  
-**Activation State:** **BLOCKED BY DESIGN (AWAITING EXPLICIT OPERATOR EXECUTION).** `ipo research readiness --strict --json` reports `preflight_status: "blocked"`, `ready_for_operator_activation: false`, `network_calls: 0`, and untouched real private storage (`storage_initialized: false`).  
+**Date:** 2026-12-14
+**Preflight Version:** `08f-activation-preflight-v1`
+**Activation State:** **BLOCKED BY DESIGN (AWAITING EXPLICIT OPERATOR EXECUTION).** `ipo research readiness --strict --json` reports `preflight_status: "blocked"`, `ready_for_operator_activation: false`, `network_calls: 0`, and untouched real private storage (`storage_initialized: false`).
 **Genuine Prospective Cohort:** Empty — live provider verification, live shadow collection, and the 7-day operational soak remain inactive.
 
 ---

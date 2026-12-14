@@ -992,5 +992,3 @@ def test_as_of_reproducibility_late_windows_cancelled_and_reuse_parity_tamper(tm
     assert v_reuse["verified"] is False
     assert v_reuse["monitoring_cross_checks_ok"] is False
     assert any("reused_parity_mismatch" in e for e in v_reuse["errors"])
-
-

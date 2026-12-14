@@ -567,4 +567,3 @@ def test_deterministic_review_dispositions_idempotency_redaction_and_non_promoti
     bad_disp["governance"] = {"promotion_decision": "promoted", "experiment_activation_performed": True}
     with pytest.raises(PG.ContractValidationError):
         PG.validate_disposition_response_contract(bad_disp)
-

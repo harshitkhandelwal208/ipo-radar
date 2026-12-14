@@ -1,6 +1,6 @@
 # Prospective Model Performance Monitoring (`PROSPECTIVE_MONITORING.md`)
 
-> **Status:** Read-only offline monitoring layer (`08d-prospective-monitoring-v1`).  
+> **Status:** Read-only offline monitoring layer (`08d-prospective-monitoring-v1`).
 > **Live Prospective Cohort:** Empty / not yet started (`research_ledger.sqlite` does not exist; zero genuine prospective forecasts or outcomes exist). Monitoring reports run before real prospective records arrive report `cohort_empty: true` and `insufficient_for_evaluation: true`.
 
 ---

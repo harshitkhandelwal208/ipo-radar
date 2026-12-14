@@ -1,6 +1,6 @@
 # Live Prospective Operations Runbook (`LIVE_OPERATIONS.md`)
 
-> **Scope:** Operator runbook for IPO Radar's private prospective research environment (storage, backups, provider verification, experiment lifecycle, continuous scheduler supervision, daily monitoring, recovery, and 7-day operational soak verification).  
+> **Scope:** Operator runbook for IPO Radar's private prospective research environment (storage, backups, provider verification, experiment lifecycle, continuous scheduler supervision, daily monitoring, recovery, and 7-day operational soak verification).
 > **Related Docs:** [`LIVE_ACTIVATION.md`](LIVE_ACTIVATION.md) | [`OPERATIONAL_READINESS.md`](OPERATIONAL_READINESS.md) | [`SCHEDULER_OPERATIONS.md`](SCHEDULER_OPERATIONS.md) | [`OPERATIONAL_SOAK.md`](OPERATIONAL_SOAK.md) | [`SOAK_CHECKLIST.md`](SOAK_CHECKLIST.md) | [`DISASTER_RECOVERY.md`](DISASTER_RECOVERY.md) | [`PRIVATE_STORAGE.md`](PRIVATE_STORAGE.md) | [`PROSPECTIVE_MONITORING.md`](PROSPECTIVE_MONITORING.md) | [`INDEPENDENT_OBSERVATION_COLLECTION.md`](INDEPENDENT_OBSERVATION_COLLECTION.md) | [`OBSERVATION_SCHEMA.md`](OBSERVATION_SCHEMA.md) | [`OBSERVATION_DATA_QUALITY.md`](OBSERVATION_DATA_QUALITY.md)
 
 ---

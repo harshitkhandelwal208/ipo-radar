@@ -1,7 +1,7 @@
 # Exchange-Native Leakage Audit Report (Task 09A.5)
 
-> **Engine:** [`audit_leakage`](../src/ipo_radar/data/exchange_native/leakage.py)  
-> **Regression Suite:** [`tests/test_task09a_quality_leakage.py`](../tests/test_task09a_quality_leakage.py)  
+> **Engine:** [`audit_leakage`](../src/ipo_radar/data/exchange_native/leakage.py)
+> **Regression Suite:** [`tests/test_task09a_quality_leakage.py`](../tests/test_task09a_quality_leakage.py)
 > **Fail-Closed Policy:** Any temporal, target, column-layer, provenance-lineage, numeric-alias (`|corr| >= 0.9999` or equality), or cross-fold violation forces `LeakageAuditResult.passed = False` (`schema_version=09a-exchange-native-v1`).
 
 ---

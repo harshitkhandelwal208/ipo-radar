@@ -1,6 +1,6 @@
 # Task 08G.1 — Market Data Recovery, Provider Freshness, and Activation Resumption (`TASK_08G_1.md`)
 
-> **Status:** `DATA RECOVERY COMPLETE — ACTIVATION PENDING`  
+> **Status:** `DATA RECOVERY COMPLETE — ACTIVATION PENDING`
 > **Handoff:** [`handoffs/TASK_08G_1.md`](handoffs/TASK_08G_1.md) | **Details:** [`PROVIDER_FRESHNESS.md`](PROVIDER_FRESHNESS.md) | [`MARKET_DATA_RECOVERY.md`](MARKET_DATA_RECOVERY.md)
 
 ---

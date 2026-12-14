@@ -687,4 +687,3 @@ def test_complete_feature_extraction_and_flat_schema_edge_cases() -> None:
     norm_bad_aud = normalize_financial_block(bad_audited)
     assert norm_bad_aud.valid is False
     assert "invalid_audited_flag" in norm_bad_aud.rejection_reasons
-

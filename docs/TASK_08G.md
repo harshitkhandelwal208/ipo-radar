@@ -1,6 +1,6 @@
 # Task 08G — Live Activation Attempt, Diagnostics, and Operations Readiness (`TASK_08G.md`)
 
-> **Final State:** `BLOCKED — activation prerequisite failed`  
+> **Final State:** `BLOCKED — activation prerequisite failed`
 > **Runbook:** [`LIVE_OPERATIONS.md`](LIVE_OPERATIONS.md) | **Handoff:** [`handoffs/TASK_08G.md`](handoffs/TASK_08G.md)
 
 ---

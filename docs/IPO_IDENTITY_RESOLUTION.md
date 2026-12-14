@@ -1,7 +1,7 @@
 # Task 09A.2 — IPO Identity Resolution Specification (`IPO_IDENTITY_RESOLUTION.md`)
 
-> **Module:** `src/ipo_radar/data/exchange_native/identity.py`  
-> **Contracts:** `src/ipo_radar/data/exchange_native/contracts.py` (`CanonicalIPOIdentity`, `QuarantineRecord`, `IDENTITY_STATES`, `ensure_aware_utc`)  
+> **Module:** `src/ipo_radar/data/exchange_native/identity.py`
+> **Contracts:** `src/ipo_radar/data/exchange_native/contracts.py` (`CanonicalIPOIdentity`, `QuarantineRecord`, `IDENTITY_STATES`, `ensure_aware_utc`)
 > **Reused Helpers:** `ipo_radar.live.keys` (`company_key`, `same_company`), `ipo_radar.data.india` (`_name_related`)
 
 ---

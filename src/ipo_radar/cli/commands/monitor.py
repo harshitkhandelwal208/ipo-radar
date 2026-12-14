@@ -377,4 +377,3 @@ def disposition_record(
 
     if res["status"] == "unavailable":
         raise typer.Exit(EXIT_NOT_AVAILABLE)
-

@@ -1456,6 +1456,7 @@ def predict_with_research_bundle(
         closing_record=closing_rec,
         private_baseline_provenance={
             "contributing_ipo_ids": list(baseline_res.contributing_ipo_ids),
+            "outcome_event_ids": dict(baseline_res.outcome_event_ids),
             "contributing_outcome_utcs": list(baseline_res.contributing_outcome_utcs),
             "latest_eligible_outcome_utc": latest_out_utc,
             "baseline_cutoff_utc": baseline_res.cutoff_utc,

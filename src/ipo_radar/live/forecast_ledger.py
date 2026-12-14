@@ -591,10 +591,73 @@ class ProspectiveLedgerStore:
         migrate_ledger(self.db_path)
 
     # ---- Experiment Registry ------------------------------------------------
-    def register_experiment(self, experiment: PR.ProspectiveExperiment) -> PR.ProspectiveExperiment:
+    @staticmethod
+    def _check_bundle_compatibility(
+        exp: PR.ProspectiveExperiment,
+        bundle_dir: Path | str,
+    ) -> list[str]:
+        """Verify frozen experiment metadata against an on-disk Task 07D.1 research bundle."""
+        bundle = RB7.load_and_validate_research_bundle(Path(bundle_dir))
+        schema_hash = PR.compute_ordered_feature_schema_hash(bundle.ordered_features_by_stage)
+        cal_hash = PR.compute_calibration_config_hash(bundle.decision_policy)
+        mismatches: list[str] = []
+        if bundle.bundle_version != exp.bundle_version:
+            mismatches.append(f"bundle_version:{bundle.bundle_version}!={exp.bundle_version}")
+        if exp.bundle_sha256 != "unpacked" and bundle.bundle_hash != exp.bundle_sha256:
+            mismatches.append("bundle_sha256_mismatch")
+        if bundle.feature_schema_version != exp.feature_schema_version:
+            mismatches.append("feature_schema_version_mismatch")
+        if schema_hash != exp.ordered_feature_schema_hash:
+            mismatches.append("ordered_feature_schema_hash_mismatch")
+        if cal_hash != exp.calibration_config_hash:
+            mismatches.append("calibration_config_hash_mismatch")
+        if bundle.source_fingerprint != exp.source_fingerprint:
+            mismatches.append("source_fingerprint_mismatch")
+        return mismatches
+
+    @staticmethod
+    def _validate_experiment_fingerprints(
+        exp: PR.ProspectiveExperiment,
+        *,
+        require_packaged_bundle: bool = False,
+    ) -> None:
+        """Reject experiments missing required provenance fingerprints or bundle digests."""
+        missing: list[str] = []
+        if not str(exp.source_fingerprint or "").strip():
+            missing.append("source_fingerprint")
+        if not str(exp.bundle_sha256 or "").strip():
+            missing.append("bundle_sha256")
+        elif require_packaged_bundle and exp.bundle_sha256 == "unpacked":
+            missing.append("bundle_sha256_unpacked")
+        if not str(exp.dataset_sha256 or "").strip():
+            missing.append("dataset_sha256")
+        if not str(exp.ordered_feature_schema_hash or "").strip():
+            missing.append("ordered_feature_schema_hash")
+        if not str(exp.calibration_config_hash or "").strip():
+            missing.append("calibration_config_hash")
+        if missing:
+            raise PR.ProtocolMismatchError(
+                f"experiment {exp.experiment_id!r} missing required fingerprints: {', '.join(missing)}"
+            )
+
+    def register_experiment(
+        self,
+        experiment: PR.ProspectiveExperiment,
+        *,
+        allow_existing: bool = True,
+        require_fingerprints: bool = False,
+        require_packaged_bundle: bool = False,
+    ) -> PR.ProspectiveExperiment:
         verified = PR.verify_experiment_integrity(experiment)
         if verified.status != "DRAFT":
             raise PR.ExperimentError("new experiments must start in DRAFT status; never auto-activate")
+        if require_fingerprints or require_packaged_bundle:
+            self._validate_experiment_fingerprints(verified, require_packaged_bundle=require_packaged_bundle)
+        proto_errors = PR.validate_experiment_protocol_config(verified)
+        if require_fingerprints and proto_errors:
+            raise PR.ProtocolMismatchError(
+                f"experiment {verified.experiment_id!r} fails protocol validation: {', '.join(proto_errors)}"
+            )
 
         def _tx(conn: sqlite3.Connection) -> PR.ProspectiveExperiment:
             row = conn.execute(
@@ -602,6 +665,10 @@ class ProspectiveLedgerStore:
                 (verified.experiment_id,),
             ).fetchone()
             if row is not None:
+                if not allow_existing:
+                    raise PR.ExperimentFrozenError(
+                        f"experiment {verified.experiment_id!r} already exists; silent replacement is prohibited"
+                    )
                 existing = PR.verify_experiment_integrity(json.loads(str(row[0])))
                 if not hmac.compare_digest(existing.protocol_checksum, verified.protocol_checksum):
                     raise PR.ExperimentFrozenError(
@@ -640,7 +707,12 @@ class ProspectiveLedgerStore:
                 conn,
                 event_type="EXPERIMENT_REGISTERED",
                 experiment_id=verified.experiment_id,
-                details={"status": verified.status, "protocol_checksum": verified.protocol_checksum},
+                details={
+                    "status": verified.status,
+                    "protocol_checksum": verified.protocol_checksum,
+                    "bundle_sha256": verified.bundle_sha256,
+                    "source_fingerprint": verified.source_fingerprint,
+                },
             )
             return verified
 
@@ -710,6 +782,70 @@ class ProspectiveLedgerStore:
 
         return _run_write_tx(self.db_path, _tx)
 
+    @staticmethod
+    def _check_lifecycle_preconditions(
+        conn: sqlite3.Connection,
+        *,
+        experiment_id: str,
+        cur: PR.ProspectiveExperiment,
+        target_status: str,
+        expected_from_status: str | None = None,
+        bundle_dir: Path | str | None = None,
+        reason: str = "",
+        require_reason: bool = False,
+        require_packaged_bundle: bool = False,
+        allow_concurrent_active: bool = True,
+    ) -> None:
+        """Enforce allowed transitions, fingerprint completeness, bundle parity, reason policy, and single-ACTIVE rules."""
+        if expected_from_status is not None and cur.status != expected_from_status:
+            if target_status == "ACTIVE" and expected_from_status == "FROZEN" and cur.status == "ACTIVE":
+                raise PR.InvalidTransitionError(
+                    f"experiment {experiment_id!r} is already ACTIVE (activated_at_utc={cur.activated_at_utc}); duplicate activation is prohibited"
+                )
+            if target_status == "ACTIVE" and expected_from_status == "FROZEN" and cur.status == "PAUSED":
+                raise PR.InvalidTransitionError(
+                    f"experiment {experiment_id!r} is PAUSED; use resume rather than activate to preserve activation identity"
+                )
+            raise PR.InvalidTransitionError(
+                f"lifecycle transition requires status {expected_from_status!r}, got {cur.status!r}"
+            )
+
+        PR.validate_status_transition(cur.status, target_status)
+
+        if (require_reason or target_status == "INVALIDATED") and require_reason:
+            if len(str(reason or "").strip()) < 3:
+                raise PR.ExperimentError(
+                    f"transition {cur.status!r} -> {target_status!r} requires a documented non-empty reason"
+                )
+
+        if target_status in ("FROZEN", "ACTIVE"):
+            ProspectiveLedgerStore._validate_experiment_fingerprints(
+                cur,
+                require_packaged_bundle=require_packaged_bundle,
+            )
+            proto_errors = PR.validate_experiment_protocol_config(cur)
+            if proto_errors:
+                raise PR.ProtocolMismatchError(
+                    f"experiment {experiment_id!r} protocol invalid for {target_status}: {', '.join(proto_errors)}"
+                )
+            if bundle_dir is not None:
+                mismatches = ProspectiveLedgerStore._check_bundle_compatibility(cur, bundle_dir)
+                if mismatches:
+                    raise PR.ProtocolMismatchError(
+                        f"bundle incompatibility for experiment {experiment_id!r}: {', '.join(mismatches)}"
+                    )
+
+        if target_status == "ACTIVE" and not allow_concurrent_active:
+            other_rows = conn.execute(
+                f"SELECT experiment_id FROM {EXPERIMENTS_TABLE} WHERE status = 'ACTIVE' AND experiment_id != ?",
+                (str(experiment_id),),
+            ).fetchall()
+            if other_rows:
+                others = ", ".join(str(r[0]) for r in other_rows)
+                raise PR.InvalidTransitionError(
+                    f"concurrent ACTIVE experiment(s) already exist ({others}); pause/complete before activating {experiment_id!r}"
+                )
+
     def transition_experiment_status(
         self,
         experiment_id: str,
@@ -717,6 +853,12 @@ class ProspectiveLedgerStore:
         *,
         reason: str = "",
         now_utc: datetime | None = None,
+        expected_from_status: str | None = None,
+        bundle_dir: Path | str | None = None,
+        require_reason: bool = False,
+        require_packaged_bundle: bool = False,
+        allow_concurrent_active: bool = True,
+        action_mode: str | None = None,
     ) -> PR.ProspectiveExperiment:
         """Apply a validated lifecycle transition (`DRAFT -> FROZEN -> ACTIVE -> ...`) without mutating protocol."""
         ts_iso = (
@@ -733,7 +875,18 @@ class ProspectiveLedgerStore:
             if row is None:
                 raise PR.ExperimentError(f"experiment {experiment_id!r} not found")
             cur = PR.verify_experiment_integrity(json.loads(str(row[0])))
-            PR.validate_status_transition(cur.status, target_status)
+            self._check_lifecycle_preconditions(
+                conn,
+                experiment_id=str(experiment_id),
+                cur=cur,
+                target_status=target_status,
+                expected_from_status=expected_from_status,
+                bundle_dir=bundle_dir,
+                reason=reason,
+                require_reason=require_reason,
+                require_packaged_bundle=require_packaged_bundle,
+                allow_concurrent_active=allow_concurrent_active,
+            )
             d = cur.to_dict()
             d["status"] = target_status
             if target_status == "ACTIVE" and d.get("activated_at_utc") is None:
@@ -744,15 +897,242 @@ class ProspectiveLedgerStore:
                 f"UPDATE {EXPERIMENTS_TABLE} SET status=?, activated_at_utc=?, protocol_json=? WHERE experiment_id=?",
                 (updated.status, updated.activated_at_utc, p_json, updated.experiment_id),
             )
+            ev_type = (
+                "EXPERIMENT_RESUMED"
+                if action_mode == "resume"
+                else f"EXPERIMENT_{target_status}"
+            )
             _append_audit_event(
                 conn,
-                event_type=f"EXPERIMENT_{target_status}",
+                event_type=ev_type,
                 experiment_id=updated.experiment_id,
-                details={"from_status": cur.status, "to_status": target_status, "reason": reason},
+                details={
+                    "from_status": cur.status,
+                    "to_status": target_status,
+                    "action_mode": action_mode or target_status.lower(),
+                    "reason": str(reason or "").strip(),
+                    "transition_time_utc": ts_iso,
+                    "activated_at_utc": updated.activated_at_utc,
+                },
+                now_utc=ts_iso,
             )
             return updated
 
         return _run_write_tx(self.db_path, _tx)
+
+    def list_audit_events(self, *, experiment_id: str | None = None) -> list[dict[str, Any]]:
+        """Read-only chronological retrieval of verified ledger audit events."""
+        where = "WHERE experiment_id = ?" if experiment_id is not None else ""
+        params = (str(experiment_id),) if experiment_id is not None else ()
+        with closing(_connect(self.db_path, apply_migrations=True)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT event_id, event_time_utc, event_type, experiment_id, canonical_ipo_id, details_json, event_checksum
+                FROM {AUDIT_TABLE} {where}
+                ORDER BY event_id ASC
+                """,
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for ev_id, ts, etype, eid, cid, dj, csum in rows:
+            ev_p = {
+                "event_time_utc": ts,
+                "event_type": etype,
+                "experiment_id": eid,
+                "canonical_ipo_id": cid,
+                "details_json": dj,
+            }
+            if not hmac.compare_digest(_canon_checksum(ev_p), str(csum)):
+                raise LedgerError(f"audit:{ev_id}:checksum_mismatch")
+            out.append({
+                "event_id": int(ev_id),
+                "event_time_utc": str(ts),
+                "event_type": str(etype),
+                "experiment_id": eid,
+                "canonical_ipo_id": cid,
+                "details": json.loads(str(dj)),
+            })
+        return redact_mapping({"events": out})["events"]
+
+    def pause_accountability_summary(self, experiment_id: str) -> dict[str, Any]:
+        """Summarize pause/resume intervals and missed-window accountability for an experiment."""
+        exp = self.get_experiment(experiment_id)
+        events = self.list_audit_events(experiment_id=experiment_id)
+        elig = self.list_eligibility_events(experiment_id=experiment_id)
+
+        intervals: list[dict[str, Any]] = []
+        open_pause: str | None = None
+        total_paused_s = 0.0
+        for ev in events:
+            et = ev["event_type"]
+            ts = str(ev["event_time_utc"])
+            if et == "EXPERIMENT_PAUSED":
+                if open_pause is None:
+                    open_pause = ts
+                    intervals.append({"paused_at_utc": ts, "resumed_at_utc": None, "reason": ev["details"].get("reason", "")})
+            elif et in ("EXPERIMENT_RESUMED", "EXPERIMENT_ACTIVE") and open_pause is not None:
+                dt_p = cutoffs.normalize_utc(open_pause)
+                dt_r = cutoffs.normalize_utc(ts)
+                dur = max(0.0, (dt_r - dt_p).total_seconds())
+                total_paused_s += dur
+                intervals[-1]["resumed_at_utc"] = ts
+                intervals[-1]["duration_seconds"] = round(dur, 2)
+                open_pause = None
+
+        missed = [e for e in elig if e["eligibility_status"] == "missed_prediction_window"]
+        missed_paused = [e for e in missed if "paused_during_prediction_window" in e.get("reasons", [])]
+        universe_count = sum(1 for e in elig if e["counts_toward_universe"])
+        return redact_mapping({
+            "experiment_id": exp.experiment_id,
+            "status": exp.status,
+            "activated_at_utc": exp.activated_at_utc,
+            "pause_count": len(intervals),
+            "currently_paused": open_pause is not None,
+            "total_completed_paused_seconds": round(total_paused_s, 2),
+            "intervals": intervals,
+            "universe_records": universe_count,
+            "missed_windows_total": len(missed),
+            "missed_while_paused_count": len(missed_paused),
+        })
+
+    @staticmethod
+    def preview_create_experiment_readonly(
+        db_path: Path | str | None,
+        *,
+        experiment: PR.ProspectiveExperiment,
+        bundle_dir: Path | str | None = None,
+        require_packaged_bundle: bool = True,
+    ) -> dict[str, Any]:
+        """Dry-run check for experiment creation without creating or mutating any SQLite database."""
+        path = Path(db_path or config.RESEARCH_DB)
+        errors: list[str] = []
+        try:
+            verified = PR.verify_experiment_integrity(experiment)
+        except Exception as exc:
+            return redact_mapping({
+                "dry_run": True,
+                "action": "create",
+                "would_succeed": False,
+                "database_exists": path.exists(),
+                "errors": [redact_diagnostic(f"{type(exc).__name__}: {exc}")],
+            })
+        try:
+            ProspectiveLedgerStore._validate_experiment_fingerprints(
+                verified, require_packaged_bundle=require_packaged_bundle
+            )
+        except Exception as exc:
+            errors.append(redact_diagnostic(f"{type(exc).__name__}: {exc}"))
+        errors.extend(PR.validate_experiment_protocol_config(verified))
+        if bundle_dir is not None:
+            try:
+                errors.extend(ProspectiveLedgerStore._check_bundle_compatibility(verified, bundle_dir))
+            except Exception as exc:
+                errors.append(redact_diagnostic(f"{type(exc).__name__}: {exc}"))
+
+        existing_conflict = False
+        if path.exists():
+            try:
+                with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+                    if _table_exists(conn, EXPERIMENTS_TABLE):
+                        row = conn.execute(
+                            f"SELECT status FROM {EXPERIMENTS_TABLE} WHERE experiment_id = ?",
+                            (verified.experiment_id,),
+                        ).fetchone()
+                        if row is not None:
+                            existing_conflict = True
+                            errors.append(
+                                f"experiment {verified.experiment_id!r} already exists (status={row[0]}); silent replacement prohibited"
+                            )
+            except sqlite3.Error as exc:
+                errors.append(redact_diagnostic(f"sqlite_error: {type(exc).__name__}: {exc}"))
+
+        return redact_mapping({
+            "dry_run": True,
+            "action": "create",
+            "would_succeed": len(errors) == 0,
+            "database_exists": path.exists(),
+            "existing_conflict": existing_conflict,
+            "experiment": verified.to_dict(),
+            "errors": errors,
+        })
+
+    @staticmethod
+    def preview_lifecycle_transition_readonly(
+        db_path: Path | str | None,
+        *,
+        experiment_id: str,
+        target_status: str,
+        expected_from_status: str | None = None,
+        bundle_dir: Path | str | None = None,
+        reason: str = "",
+        require_reason: bool = False,
+        require_packaged_bundle: bool = False,
+        allow_concurrent_active: bool = False,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run lifecycle validation without creating or mutating any SQLite database."""
+        path = Path(db_path or config.RESEARCH_DB)
+        if not path.exists():
+            return redact_mapping({
+                "dry_run": True,
+                "experiment_id": str(experiment_id),
+                "target_status": target_status,
+                "would_succeed": False,
+                "database_exists": False,
+                "errors": ["research_ledger_missing"],
+            })
+        errors: list[str] = []
+        current_exp: dict[str, Any] | None = None
+        projected_exp: dict[str, Any] | None = None
+        try:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+                if not _table_exists(conn, EXPERIMENTS_TABLE):
+                    errors.append("experiments_table_missing")
+                else:
+                    row = conn.execute(
+                        f"SELECT protocol_json FROM {EXPERIMENTS_TABLE} WHERE experiment_id = ?",
+                        (str(experiment_id),),
+                    ).fetchone()
+                    if row is None:
+                        errors.append(f"experiment {experiment_id!r} not found")
+                    else:
+                        cur = PR.verify_experiment_integrity(json.loads(str(row[0])))
+                        current_exp = cur.to_dict()
+                        ProspectiveLedgerStore._check_lifecycle_preconditions(
+                            conn,
+                            experiment_id=str(experiment_id),
+                            cur=cur,
+                            target_status=target_status,
+                            expected_from_status=expected_from_status,
+                            bundle_dir=bundle_dir,
+                            reason=reason,
+                            require_reason=require_reason,
+                            require_packaged_bundle=require_packaged_bundle,
+                            allow_concurrent_active=allow_concurrent_active,
+                        )
+                        ts_iso = (
+                            cutoffs.normalize_utc(now_utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                            if now_utc is not None
+                            else _utc_now_iso()
+                        )
+                        d = cur.to_dict()
+                        d["status"] = target_status
+                        if target_status == "ACTIVE" and d.get("activated_at_utc") is None:
+                            d["activated_at_utc"] = ts_iso
+                        projected_exp = PR.verify_experiment_integrity(d).to_dict()
+        except Exception as exc:
+            errors.append(redact_diagnostic(f"{type(exc).__name__}: {exc}"))
+        return redact_mapping({
+            "dry_run": True,
+            "experiment_id": str(experiment_id),
+            "from_status": current_exp.get("status") if current_exp else None,
+            "target_status": target_status,
+            "would_succeed": len(errors) == 0,
+            "database_exists": True,
+            "current_experiment": current_exp,
+            "projected_experiment": projected_exp,
+            "errors": errors,
+        })
 
     def validate_experiment(
         self,
@@ -779,22 +1159,7 @@ class ProspectiveLedgerStore:
         if bundle_dir is not None:
             checks["bundle_checked"] = True
             try:
-                bundle = RB7.load_and_validate_research_bundle(Path(bundle_dir))
-                schema_hash = PR.compute_ordered_feature_schema_hash(bundle.ordered_features_by_stage)
-                cal_hash = PR.compute_calibration_config_hash(bundle.decision_policy)
-                mismatches = []
-                if bundle.bundle_version != exp.bundle_version:
-                    mismatches.append(f"bundle_version:{bundle.bundle_version}!={exp.bundle_version}")
-                if exp.bundle_sha256 != "unpacked" and bundle.bundle_hash != exp.bundle_sha256:
-                    mismatches.append("bundle_sha256_mismatch")
-                if bundle.feature_schema_version != exp.feature_schema_version:
-                    mismatches.append("feature_schema_version_mismatch")
-                if schema_hash != exp.ordered_feature_schema_hash:
-                    mismatches.append("ordered_feature_schema_hash_mismatch")
-                if cal_hash != exp.calibration_config_hash:
-                    mismatches.append("calibration_config_hash_mismatch")
-                if bundle.source_fingerprint != exp.source_fingerprint:
-                    mismatches.append("source_fingerprint_mismatch")
+                mismatches = self._check_bundle_compatibility(exp, bundle_dir)
                 checks["bundle_compatible"] = len(mismatches) == 0
                 checks["errors"].extend(mismatches)
             except Exception as exc:
@@ -1196,6 +1561,7 @@ class ProspectiveLedgerStore:
                     "stage": req_stage,
                     "eligibility_status": rec.eligibility_status,
                     "temporal_status": rec.temporal_status,
+                    "baseline_outcome_event_ids": prov.get("outcome_event_ids", {}),
                 },
                 now_utc=rec.committed_at_utc,
             )
@@ -1394,7 +1760,11 @@ class ProspectiveLedgerStore:
 
     # ---- Integrity, Denominators, Export, Backup & Restore ------------------
     @staticmethod
-    def _verify_integrity_on_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+    def _verify_integrity_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        _include_outcomes: bool = True,
+    ) -> dict[str, Any]:
         """Run structural and SHA-256 checksum verification on an open SQLite connection."""
         pragma_ok = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         schema_v = _current_schema_version(conn)
@@ -1535,6 +1905,33 @@ class ProspectiveLedgerStore:
             if not hmac.compare_digest(_canon_checksum(ev_p), str(csum)):
                 errors.append(f"audit:{ev_id}:checksum_mismatch")
 
+        extra_outcome: dict[str, Any] = {}
+        if _include_outcomes and _table_exists(conn, "outcome_migrations"):
+            from ipo_radar.live import outcomes as OC
+
+            oc_ver = OC._verify_outcome_tables_only_on_conn(conn, require_tables=True)
+            counts.update(oc_ver["counts"])
+            errors.extend(oc_ver["errors"])
+            extra_outcome = {
+                "outcome_schema_version": oc_ver["outcome_schema_version"],
+                "outcome_checksums_ok": oc_ver["outcome_checksums_ok"],
+            }
+
+        extra_gov: dict[str, Any] = {}
+        if any(
+            _table_exists(conn, t)
+            for t in ("governance_migrations", "governance_dispositions", "governance_audit_events")
+        ):
+            from ipo_radar.live import governance as GOV
+
+            gov_ver = GOV._verify_governance_tables_only_on_conn(conn, require_tables=True)
+            counts.update(gov_ver["counts"])
+            errors.extend(gov_ver["errors"])
+            extra_gov = {
+                "governance_schema_version": gov_ver["governance_schema_version"],
+                "governance_checksums_ok": gov_ver["governance_checksums_ok"],
+            }
+
         return redact_mapping({
             "sqlite_integrity_ok": pragma_ok,
             "schema_version": schema_v,
@@ -1543,6 +1940,8 @@ class ProspectiveLedgerStore:
             "counts": counts,
             "errors": errors,
             "integrity_limitation_note": SQLITE_INTEGRITY_LIMITATION_NOTE,
+            **extra_outcome,
+            **extra_gov,
         })
 
     def verify_integrity(self) -> dict[str, Any]:

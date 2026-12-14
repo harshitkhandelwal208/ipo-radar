@@ -290,6 +290,7 @@ class CausalBaselineResolution:
     contributing_outcome_utcs: tuple[str, ...]
     excluded_reasons: dict[str, int]
     fallback_reason: str | None = None
+    outcome_event_ids: tuple[tuple[str, str], ...] = ()
 
 
 def valid_label_audit_mask(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -417,8 +418,14 @@ def resolve_causal_baseline(
             continue
         eligible.append((ts_dt, cid, float(y_raw)))
 
+    # Include immutable revision IDs while preserving historical-only fingerprints.
+    revisions = {}
+    if "_outcome_id" in filtered:
+        revisions = {str(cid): str(event) for cid, event in
+                     zip(filtered["_cid"], filtered["_outcome_id"]) if pd.notna(event)}
     hist_payload = json.dumps(
-        [(cid, ts.isoformat(), round(val, 8)) for ts, cid, val in eligible],
+        [(cid, ts.isoformat(), round(val, 8), *([revisions[cid]] if cid in revisions else []))
+         for ts, cid, val in eligible],
         separators=(",", ":"),
     ).encode("utf-8")
     history_hash = hashlib.sha256(hist_payload).hexdigest()[:16]
@@ -466,6 +473,7 @@ def resolve_causal_baseline(
         cutoff_utc=cutoff_iso,
         history_hash=history_hash,
         contributing_ipo_ids=tuple(cid for _, cid, _ in selected),
+        outcome_event_ids=tuple((cid, revisions[cid]) for _, cid, _ in selected if cid in revisions),
         contributing_outcome_utcs=tuple(ts.isoformat() for ts, _, _ in selected),
         excluded_reasons=excl,
         fallback_reason=fb_reason,

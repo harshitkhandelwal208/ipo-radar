@@ -95,7 +95,8 @@ def build_timeline(query: str, *, view: View | None = None) -> tuple[View, match
     if res.match is None or res.ambiguous:
         return resolved_view, res, None
     ipo = res.match
-    events = backend.snapshot_events(ipo.ipo_id)
+    from ipo_radar.cli.workflows import disclose_readings
+    events = disclose_readings(backend.snapshot_events(ipo.ipo_id), resolved_view.now)
     gaps = backend.snapshot_coverage_gaps(ipo.ipo_id)
     now = datetime.now(IST)
     contract = TimelineContract(

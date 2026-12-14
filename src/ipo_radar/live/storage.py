@@ -74,7 +74,11 @@ class StorageTargets:
         eff_sch = Path(scheduler_db) if scheduler_db is not None else (eff_dir / "shadow_scheduler.sqlite" if config_dir is not None else Path(config.SCHEDULER_DB))
         eff_bak = Path(backups_dir) if backups_dir is not None else (eff_dir / "backups" if eff_dir is not None else None)
         eff_exp = Path(exports_dir) if exports_dir is not None else (eff_dir / "exports" if eff_dir is not None else None)
-        eff_cache = Path(live_cache_dir) if live_cache_dir is not None else (eff_dir / "live_cache" if eff_dir is not None else None)
+        eff_cache = (
+            Path(live_cache_dir)
+            if live_cache_dir is not None
+            else (eff_dir / "live-cache" if config_dir is not None else (Path(config.LIVE_CACHE) if default_dir_requested else None))
+        )
         eff_cfg = Path(config_file) if config_file is not None else (eff_dir / "alerts.toml" if config_dir is not None else (Path(config.CONFIG_FILE) if default_dir_requested else None))
         return cls(
             research_db=eff_rdb,
@@ -209,8 +213,13 @@ def _check_parent_chain_safe(path: Path, managed_roots: set[Path]) -> str | None
 def _inspect_snapshot_readonly(sdb: Path) -> dict[str, Any]:
     if not sdb.exists() or sdb.is_symlink():
         return {"exists": False, "integrity_ok": False, "schema_version": 0, "snapshot_count": 0}
+    from ipo_radar.live import outcomes as OC
+
     try:
-        with closing(sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)) as conn:
+        _, conn = OC._open_readonly_conn(sdb)
+        if conn is None:
+            return {"exists": False, "integrity_ok": False, "schema_version": 0, "snapshot_count": 0}
+        with closing(conn):
             ic = conn.execute("PRAGMA integrity_check").fetchone()
             integrity_ok = bool(ic and str(ic[0]).lower() == "ok")
             ver = snapshots._current_version(conn)
@@ -222,7 +231,7 @@ def _inspect_snapshot_readonly(sdb: Path) -> dict[str, Any]:
                 "schema_version": ver,
                 "snapshot_count": cnt,
             }
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OC.OutcomeError) as exc:
         return {
             "exists": True,
             "integrity_ok": False,
@@ -718,7 +727,9 @@ def init_storage(
 
     FL.migrate_ledger(targets.research_db)
     SS.SchedulerStateStore(targets.scheduler_db)
-    if include_state_db:
+    if include_state_db and (
+        not sdb_info["exists"] or int(sdb_info.get("schema_version") or 0) < snapshots.SCHEMA_VERSION
+    ):
         snapshots.migrate(targets.state_db)
 
     # Set 0o600 cleanly on newly created DB files & existing sidecars

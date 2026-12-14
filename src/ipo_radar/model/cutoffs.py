@@ -131,15 +131,17 @@ def trading_days_between(
     close_date: date,
     *,
     holidays: Collection[date] = (),
+    special_trading_days: Collection[date] = (),
 ) -> tuple[date, ...]:
-    """Chronological trading sessions in `[open_date, close_date]`, skipping weekends and `holidays`."""
+    """Chronological trading sessions in `[open_date, close_date]`, skipping weekends and `holidays` (unless special session)."""
     if close_date < open_date:
         return ()
     holiday_set = frozenset(holidays)
+    special_set = frozenset(special_trading_days)
     days: list[date] = []
     cur = open_date
     while cur <= close_date:
-        if cur.weekday() < 5 and cur not in holiday_set:
+        if (cur.weekday() < 5 or cur in special_set) and cur not in holiday_set:
             days.append(cur)
         cur += timedelta(days=1)
     return tuple(days)
@@ -150,27 +152,35 @@ def bidding_day_index(
     session_date: date,
     *,
     holidays: Collection[date] = (),
+    special_trading_days: Collection[date] = (),
 ) -> int | None:
-    """1-based active bidding session index from `open_date`, skipping weekends and `holidays`."""
+    """1-based active bidding session index from `open_date`, skipping weekends and `holidays` (unless special session)."""
     if session_date < open_date:
         return None
     holiday_set = frozenset(holidays)
+    special_set = frozenset(special_trading_days)
     count = 0
     cur = open_date
     while cur <= session_date:
-        if cur.weekday() < 5 and cur not in holiday_set:
+        if (cur.weekday() < 5 or cur in special_set) and cur not in holiday_set:
             count += 1
         cur += timedelta(days=1)
     return count if count > 0 else None
 
 
-def _has_holiday_in_window(open_date: date, close_date: date, holidays: Collection[date]) -> bool:
-    if not holidays:
+def _has_holiday_in_window(
+    open_date: date,
+    close_date: date,
+    holidays: Collection[date],
+    special_trading_days: Collection[date] = (),
+) -> bool:
+    if not holidays and not special_trading_days:
         return False
     holiday_set = frozenset(holidays)
+    special_set = frozenset(special_trading_days)
     cur = open_date
     while cur <= close_date:
-        if cur in holiday_set or cur.weekday() >= 5:
+        if cur in holiday_set or (cur.weekday() >= 5 and cur not in special_set):
             return True
         cur += timedelta(days=1)
     return False
@@ -182,23 +192,25 @@ def compute_issue_cutoffs(
     listing_date: object,
     *,
     holidays: Collection[date] = (),
+    special_trading_days: Collection[date] = (),
     timestamp_provenance: str | None = None,
 ) -> dict[str, CutoffPoint]:
     """Resolve explicit IST and UTC cutoffs for all 5 stages (`pre_open`, `day1`, `day2`, `close`, `pre_listing`).
 
-    Handles market holidays, weekends, extended bidding (>3 sessions), shortened bidding (1-2 sessions),
-    coincident prediction stages, and missing/unknown schedules without assuming a fixed 3-day template.
+    Handles market holidays, special weekend trading sessions, weekends, extended bidding (>3 sessions),
+    shortened bidding (1-2 sessions), coincident prediction stages, and missing/unknown schedules.
     """
     od = coerce_date(open_date)
     cd = coerce_date(close_date)
     ld = coerce_date(listing_date)
     holiday_set = frozenset(holidays)
+    special_set = frozenset(special_trading_days)
 
     if timestamp_provenance == "legacy_unknown":
         base_prov = "legacy_unknown"
     elif od is None or cd is None:
         base_prov = "unknown_schedule"
-    elif _has_holiday_in_window(od, cd, holiday_set):
+    elif _has_holiday_in_window(od, cd, holiday_set, special_set):
         base_prov = "holiday_adjusted"
     else:
         base_prov = "exact_schedule"
@@ -209,7 +221,7 @@ def compute_issue_cutoffs(
         if cd < od:
             invalid_order = True
         else:
-            schedule = trading_days_between(od, cd, holidays=holiday_set)
+            schedule = trading_days_between(od, cd, holidays=holiday_set, special_trading_days=special_set)
             if not schedule:
                 # Dirty metadata where both open and close fall inside weekend/holiday: keep bounding dates.
                 schedule = (od,) if od == cd else (od, cd)

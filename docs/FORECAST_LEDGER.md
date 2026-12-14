@@ -6,7 +6,7 @@ Implementation: [`src/ipo_radar/live/forecast_ledger.py`](../src/ipo_radar/live/
 
 ---
 
-## 1. Six-Table SQLite Architecture (Schema `v2`)
+## 1. Forecast Ledger Tables (Schema `v2`)
 
 | Table | Role | Uniqueness / Key |
 |---|---|---|
@@ -16,7 +16,7 @@ Implementation: [`src/ipo_radar/live/forecast_ledger.py`](../src/ipo_radar/live/
 | `forecast_eligibility_ledger` | Denominator-preserving accounting across all 12 eligibility states | `PRIMARY KEY (experiment_id, canonical_ipo_id, market_segment, requested_stage)` |
 | `baseline_provenance_log` | Private log of `B1`/`B2` contributing IPOs, ordered history hash, & cutoff | `PRIMARY KEY (prediction_id)` |
 | `ledger_audit_events` | Append-only redacted lifecycle, commit, & eligibility event trail | `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `ledger_migrations` | Versioned schema migration registry (`v1 -> v2`) | `PRIMARY KEY (version)` |
+| `ledger_migrations` | Versioned forecast-ledger schema migration registry (`v1 -> v2`) | `PRIMARY KEY (version)` |
 
 File and backup artifacts enforce `0o600` POSIX permissions (`_chmod_private`), WAL journaling, `synchronous=NORMAL`, and `busy_timeout=5000`.
 
@@ -65,7 +65,7 @@ When `record_shadow_prediction()` commits a forecast, it stores a synchronized `
 
 | Operation | Command / API | Notes |
 |---|---|---|
-| Structural + SHA-256 check | `ipo research ledger verify` / `store.verify_integrity()` | Runs `PRAGMA integrity_check` + recomputes canonical SHA-256 checksums + cross-checks scalar SQL columns against verified JSON across all 6 tables |
+| Structural + SHA-256 check | `ipo research ledger verify` / `store.verify_integrity()` | Runs `PRAGMA integrity_check` + recomputes canonical SHA-256 checksums + cross-checks forecast-ledger scalar columns against verified JSON |
 | Aggregate-safe export | `ipo research ledger export --aggregate-only` | Exports only segment/stage counts & percentages; refuses row-level export to keep private IPO records unexposed |
 | Verified backup | `store.backup_database(dir)` | Uses SQLite online backup API (`mode=ro`), sets `0o600`, verifies backup `PRAGMA integrity_check`, returns SHA-256 |
 | Atomic restore | `ProspectiveLedgerStore.restore_database(bak, dst)` | Restores via online backup API, removes stale `-wal`/`-shm` sidecars, runs full `verify_integrity()` |
@@ -73,3 +73,9 @@ When `record_shadow_prediction()` commits a forecast, it stores a synchronized `
 ### Known Trust Limitation of Local SQLite Checksums (`SQLITE_INTEGRITY_LIMITATION_NOTE`)
 
 Canonical SHA-256 checksums reliably detect accidental file corruption, partial writes, or naive in-place column tampering (e.g., an inconsistent SQL column vs `payload_json`). **However**, local SQLite checksums cannot cryptographically prevent a privileged OS/database operator from rewriting raw SQLite rows and recomputing matching hashes without an external append-only witness (e.g., signed remote write-once storage). Task 08A relies on local `0o600` filesystem isolation plus offline audit trails as explicit local provenance controls.
+
+## 7. Listing Outcomes (Task 08C)
+
+Task 08C adds an independently versioned, additive outcome schema to this same database. Its nine tables store canonical IPO identities, lifecycle transitions, normalized observations, immutable outcome events, forecast links, quarantine and resolutions, audit events, and outcome migration metadata. Outcome events and forecast rows remain separate: reconciliation never edits a committed forecast or the audited historical dataset. Forecast-to-outcome links store both checksums and the specific outcome revision used. See [`OUTCOME_RECONCILIATION.md`](OUTCOME_RECONCILIATION.md), [`OUTCOME_DATA_DICTIONARY.md`](OUTCOME_DATA_DICTIONARY.md), and [`DISASTER_RECOVERY.md`](DISASTER_RECOVERY.md).
+
+`ipo research outcomes verify --json` checks outcome-specific integrity and chains. The shared storage backup contains the outcome tables as part of `research_ledger.sqlite`; isolated restore verification checks them when the outcome schema exists.

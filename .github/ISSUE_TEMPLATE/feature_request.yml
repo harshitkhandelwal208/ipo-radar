@@ -1,0 +1,35 @@
+name: Feature request
+description: Propose a focused local-first improvement
+title: "feature: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: Describe the user task and current limitation.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Python CLI or library
+        - Optional GUI source
+        - Documentation
+        - Data provenance or licensing
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence and constraints
+      description: Add synthetic examples, source rights/provenance, and offline expectations. Do not attach private data.

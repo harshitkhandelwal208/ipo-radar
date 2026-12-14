@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -35,7 +36,7 @@ MIGRATIONS_TABLE = "live_snapshot_migrations"
 COVERAGE_TABLE = "live_snapshot_coverage"
 OWN_SOURCE = "own snapshot"
 SCHEMA_VERSION = 2
-IST = timezone(timedelta(hours=5, minutes=30))
+IST = ZoneInfo("Asia/Kolkata")
 VALID_EVENT_KINDS = frozenset({"observation", "correction", "late_arrival"})
 VALID_COVERAGE_STATUSES = frozenset({"captured", "missed", "holiday", "extended", "partial", "failed"})
 
@@ -460,6 +461,15 @@ def read_events(
         f"FROM {TABLE} {where} "
         f"ORDER BY {_ORDER_EXPR}, ipo_id ASC, session_date_ist ASC, category ASC, provider ASC"
     )
+    from ipo_radar.live import outcomes as OC
+
+    _, ro_conn = OC._open_readonly_conn(path)
+    if ro_conn is not None:
+        with closing(ro_conn):
+            if _current_version(ro_conn) >= SCHEMA_VERSION:
+                ro_conn.row_factory = sqlite3.Row
+                rows = ro_conn.execute(sql, params).fetchall()
+                return [dict(r) for r in rows]
     with closing(_connect(path)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(sql, params).fetchall()

@@ -76,10 +76,7 @@ class StrictPitSplits:
 
 
 def outcome_timestamps_utc(df: pd.DataFrame) -> list[datetime | None]:
-    """Resolve earliest UTC instant when each row's opening outcome is genuinely known."""
-    if df.empty or "listing_date" not in df.columns:
-        return [None] * len(df)
-    return [cutoffs.listing_outcome_available_utc(d) for d in df["listing_date"]]
+    return F.outcome_timestamps_utc(df)
 
 
 def stage_cutoff_timestamps_utc(

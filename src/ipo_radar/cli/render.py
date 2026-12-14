@@ -335,6 +335,11 @@ def show_view(a: Analysis, *, ui: Ui, width: int, model_message: str | None,
     parts += [heading("Subscription", ui), *_subs(a, ui, width, history_note)]
     if history_note:
         parts.append(Text(f"  {history_note}", style=DIM))
+    peers = a.historical_peers
+    parts += [heading("Historical peers (not a forecast)", ui), Text(f"{peers.get('stage')} · {peers.get('count', 0)} matches. {peers.get('criteria', '')}")]
+    parts.append(Text(peers.get("reason") or ""))
+    if peers.get("distribution"):
+        parts.append(Text(f"Listing-open returns: {peers['distribution']}%; negative outcomes {peers['negative_count']} ({peers['negative_pct']:.1f}%)."))
     parts += [heading("Model estimate", ui), *_model(a, ui, width, model_message)]
     parts += [heading("Risk flags", ui), *_flags(a, ui)]
     if a.warnings:

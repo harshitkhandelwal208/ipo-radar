@@ -21,6 +21,7 @@ import logging
 import re
 import threading
 from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
@@ -76,7 +77,7 @@ _SNAPSHOT_FIELDS = {  # snapshot field -> schema key
     "rii": "sub_retail", "emp": "sub_employee", "total": "sub_total",
 }
 _log = logging.getLogger(__name__)
-IST = timezone(timedelta(hours=5, minutes=30))  # the site's snapshot times are Indian local time, no zone given
+IST = ZoneInfo("Asia/Kolkata")  # the site's snapshot times are Indian local time, no zone given
 END_OF_DAY = time(17, 0)
 
 

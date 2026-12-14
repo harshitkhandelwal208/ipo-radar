@@ -29,6 +29,10 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
 The `dev` extra adds pytest, optuna and huggingface_hub, used by the tests, the model search and the HuggingFace data download. It also lists shap, which the code does not import.
 
+## Offline outcome demo
+
+Run `.venv/bin/ipo research outcomes demo --json` to replay a synthetic IPO listing, correction and database restore in temporary storage. See the [outcome reconciliation guide](docs/OUTCOME_RECONCILIATION.md) for the input format and eligibility rules.
+
 ## Quick start
 
 Every command below is taken from `ipo --help` and the help of each subcommand.

@@ -222,9 +222,12 @@ def timeline(
         return
     console = ui.console()
     console.print(Text(f"{contract.company} ({contract.ipo_id}) — {contract.reading_count} snapshot readings"))
+    console.print(Text("Observation age is per reading; missing values stay missing. Velocity suppressed without regular comparable intervals."))
+    if not contract.readings:
+        console.print(Text("No stored readings; category history unavailable.", style=WARN))
     for row in contract.readings[-15:]:
         console.print(Text(
-            f"  {row.get('observed_at_utc')}  {row.get('session_ist')}  {row.get('category')}={row.get('value')}{row.get('unit') or ''}  [{row.get('provider')}]",
+            f"  {row.get('observed_at_utc')}  {row.get('session_ist')}  {row.get('category')}={row.get('value')}{row.get('unit') or ''}  [{row.get('provider')}] age={row.get('age_seconds')}s missing={row.get('missing')} change={row.get('change')}",
             style=DIM,
         ))
     if contract.coverage_gaps:

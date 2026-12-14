@@ -99,7 +99,7 @@ Primary Key: `(experiment_id, canonical_ipo_id, market_segment, requested_stage)
 
 ---
 
-## 4. Supporting Tables
+## 4. Forecast Ledger Supporting Tables
 
 ### `baseline_provenance_log` (`PRIMARY KEY (prediction_id)`)
 Private causal audit log storing `experiment_id`, `baseline_id`, `eligible_obs_count`, `contributing_ipo_ids_json`, `ordered_history_hash`, `latest_eligible_outcome_utc`, `baseline_cutoff_utc`, `recorded_at_utc`, and `record_checksum`.
@@ -112,3 +112,7 @@ Append-only redacted audit stream recording `event_time_utc`, `event_type`, `exp
 
 ### `ledger_migrations` (`version INTEGER PRIMARY KEY`)
 Records schema migration versions applied (`version = 1` / `2`, `applied_at_utc`, `description`).
+
+## 5. Listing Outcome Tables (Task 08C)
+
+Task 08C adds a separately versioned outcome schema to the same `research_ledger.sqlite` database. It does not alter the forecast schema or its records. Table names, field definitions, units, checksum roles, and revision/link semantics are documented in [`OUTCOME_DATA_DICTIONARY.md`](OUTCOME_DATA_DICTIONARY.md); the reconciliation overview is [`OUTCOME_RECONCILIATION.md`](OUTCOME_RECONCILIATION.md).

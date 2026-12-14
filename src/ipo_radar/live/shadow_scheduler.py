@@ -28,12 +28,15 @@ from ipo_radar.model import cutoffs, features as F, prospective as PR, research_
 from ipo_radar.redact import redact_diagnostic, redact_mapping
 from ipo_radar.schema import LiveIPO
 
-SCHEDULER_SCHEMA_VERSION = 1
+SCHEDULER_SCHEMA_VERSION = 2
 LEASES_TABLE = "scheduler_window_leases"
 SCHEDULES_TABLE = "scheduler_ipo_schedules"
 TELEMETRY_STATE_TABLE = "scheduler_telemetry_state"
 TELEMETRY_EVENTS_TABLE = "scheduler_telemetry_events"
 META_TABLE = "scheduler_meta"
+SOAK_RUNS_TABLE = "scheduler_soak_runs"
+SOAK_HEARTBEATS_TABLE = "scheduler_soak_heartbeats"
+SOAK_GAPS_TABLE = "scheduler_soak_downtime_gaps"
 
 
 class SchedulerInternalError(RuntimeError):
@@ -325,7 +328,55 @@ class SchedulerStateStore:
                 """
             )
             conn.execute(
-                f"INSERT OR IGNORE INTO {META_TABLE} (key, value) VALUES (?, ?)",
+                f"""
+                CREATE TABLE IF NOT EXISTS {SOAK_RUNS_TABLE} (
+                    soak_id TEXT PRIMARY KEY,
+                    experiment_id TEXT,
+                    status TEXT NOT NULL,
+                    clock_provenance TEXT NOT NULL,
+                    started_at_utc TEXT NOT NULL,
+                    stopped_at_utc TEXT,
+                    last_heartbeat_utc TEXT NOT NULL,
+                    thresholds_json TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {SOAK_HEARTBEATS_TABLE} (
+                    heartbeat_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    soak_id TEXT NOT NULL,
+                    recorded_at_utc TEXT NOT NULL,
+                    clock_provenance TEXT NOT NULL,
+                    cycle_ok INTEGER NOT NULL,
+                    active_bidding_ipos INTEGER NOT NULL,
+                    provider_ok INTEGER NOT NULL,
+                    lock_failures INTEGER NOT NULL DEFAULT 0,
+                    internal_errors INTEGER NOT NULL DEFAULT 0,
+                    details_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {SOAK_GAPS_TABLE} (
+                    gap_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    soak_id TEXT NOT NULL,
+                    gap_start_utc TEXT NOT NULL,
+                    gap_end_utc TEXT NOT NULL,
+                    duration_seconds REAL NOT NULL,
+                    classification TEXT NOT NULL,
+                    details_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT INTO {META_TABLE} (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
                 ("schema_version", str(SCHEDULER_SCHEMA_VERSION)),
             )
 
@@ -652,6 +703,24 @@ class SchedulerStateStore:
                     {"event_time_utc": r["event_time_utc"], "event_type": r["event_type"], "details": json.loads(str(r["details_json"]))}
                     for r in conn.execute(f"SELECT event_time_utc, event_type, details_json FROM {TELEMETRY_EVENTS_TABLE} ORDER BY event_id DESC LIMIT 20").fetchall()
                 ]
+                has_soak = bool(
+                    conn.execute(
+                        f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{SOAK_RUNS_TABLE}'"
+                    ).fetchone()
+                )
+                soak_count = 0
+                latest_soak: dict[str, Any] | None = None
+                if has_soak:
+                    soak_count = int(conn.execute(f"SELECT COUNT(*) FROM {SOAK_RUNS_TABLE}").fetchone()[0])
+                    srow = conn.execute(
+                        f"""
+                        SELECT soak_id, experiment_id, status, clock_provenance, started_at_utc, stopped_at_utc, last_heartbeat_utc
+                        FROM {SOAK_RUNS_TABLE}
+                        ORDER BY started_at_utc DESC LIMIT 1
+                        """
+                    ).fetchone()
+                    if srow is not None:
+                        latest_soak = dict(srow)
         except sqlite3.Error as exc:
             return redact_mapping({
                 "exists": True,
@@ -659,6 +728,8 @@ class SchedulerStateStore:
                 "schema_version": 0,
                 "leases_by_status": {},
                 "tracked_ipos": 0,
+                "soak_runs_count": 0,
+                "latest_soak": None,
                 "telemetry": OperationalTelemetry().to_dict(),
                 "recent_events": [],
                 "errors": [redact_diagnostic(f"sqlite_error: {type(exc).__name__}: {exc}")],
@@ -669,6 +740,8 @@ class SchedulerStateStore:
             "schema_version": int(meta_rows.get("schema_version", 0)),
             "leases_by_status": {str(r["status"]): int(r["cnt"]) for r in leases},
             "tracked_ipos": int(tracked),
+            "soak_runs_count": soak_count,
+            "latest_soak": latest_soak,
             "telemetry": telemetry.to_dict(),
             "recent_events": events,
             "errors": [],
@@ -701,7 +774,14 @@ class ShadowScheduler:
         self._explicit_bundle = bundle
         self.history_df = history_df
         self.indices_df = indices_df
-        self.calendar = calendar or MS.load_market_calendar()
+        if calendar is not None:
+            self.calendar = calendar
+        else:
+            db_parent = Path(ledger_store.db_path).resolve().parent
+            cfg_dir_res = Path(config.CONFIG_DIR).resolve()
+            self.calendar = MS.load_market_calendar(
+                config_dir=db_parent if db_parent != cfg_dir_res else None
+            )
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.stale_sub_hours = float(stale_sub_hours)
         self.lease_ttl_seconds = float(lease_ttl_seconds)
@@ -767,6 +847,40 @@ class ShadowScheduler:
             "schedules": [r.to_dict() for r in resolutions],
         })
 
+    def _paused_during_cutoff(
+        self,
+        experiment_id: str,
+        cutoff_utc: datetime | str | None,
+        *,
+        cache: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> bool:
+        """Return True if `cutoff_utc` fell inside an experiment pause interval."""
+        if cutoff_utc is None:
+            return False
+        intervals: list[dict[str, Any]]
+        if cache is not None and experiment_id in cache:
+            intervals = cache[experiment_id]
+        else:
+            try:
+                intervals = list(self.ledger_store.pause_accountability_summary(experiment_id).get("intervals", []))
+            except PR.ExperimentError:
+                intervals = []
+            if cache is not None:
+                cache[experiment_id] = intervals
+        if not intervals:
+            return False
+        c_dt = cutoffs.normalize_utc(cutoff_utc)
+        for iv in intervals:
+            p_raw = iv.get("paused_at_utc")
+            r_raw = iv.get("resumed_at_utc")
+            if not p_raw:
+                continue
+            p_dt = cutoffs.normalize_utc(p_raw)
+            r_dt = cutoffs.normalize_utc(r_raw) if r_raw else None
+            if c_dt >= p_dt and (r_dt is None or c_dt <= r_dt):
+                return True
+        return False
+
     def recover(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Reconcile leases, committed ledger rows, and expired windows after restart or crash."""
         now_dt = self._now_utc(now_utc)
@@ -775,6 +889,7 @@ class ShadowScheduler:
         reclaimed_expired_leases = 0
         marked_missed = 0
         resumed_pending = 0
+        pause_cache: dict[str, list[dict[str, Any]]] = {}
 
         exps = {e.experiment_id: e for e in self.ledger_store.list_experiments()}
         for row in leases:
@@ -815,6 +930,9 @@ class ShadowScheduler:
                 exp = exps.get(eid)
                 if exp is not None and exp.status == "ACTIVE" and exp.activated_at_utc:
                     t_stat = "post_outcome_backfill" if (out_dt is not None and now_dt >= out_dt) else "late_missed_window"
+                    miss_reasons = ["recovered_expired_window_never_backfilled"]
+                    if self._paused_during_cutoff(eid, row.get("scheduled_cutoff_utc"), cache=pause_cache):
+                        miss_reasons.append("paused_during_prediction_window")
                     self.ledger_store.record_eligibility_event(
                         experiment_id=eid,
                         canonical_ipo_id=cid,
@@ -824,7 +942,7 @@ class ShadowScheduler:
                         eligibility_status="missed_prediction_window",
                         temporal_status=t_stat,
                         scheduled_cutoff_utc=row.get("scheduled_cutoff_utc"),
-                        reasons=["recovered_expired_window_never_backfilled"],
+                        reasons=miss_reasons,
                         recorded_at_utc=now_dt,
                     )
                 self.scheduler_store.complete_window_lease(
@@ -905,6 +1023,7 @@ class ShadowScheduler:
                 cutoff_utc=cutoff_utc,
                 open_date=open_date,
                 holidays=self.calendar.holidays,
+                special_trading_days=self.calendar.special_trading_days,
             )
         except (AttributeError, TypeError, NameError, ImportError) as exc:
             raise SchedulerInternalError({
@@ -1152,6 +1271,7 @@ class ShadowScheduler:
         internal_diagnostics: list[dict[str, Any]] = []
         state_db = self._state_db_path()
         complete_outage = bool(collection_res is not None and not collection_res.skipped and collection_res.outage_type == "complete")
+        pause_cache: dict[str, list[dict[str, Any]]] = {}
 
         for exp in target_exps:
             if exp.status != "ACTIVE" or not exp.activated_at_utc:
@@ -1238,6 +1358,9 @@ class ShadowScheduler:
                             if (win.outcome_available_utc is not None and exp_now_dt >= win.outcome_available_utc)
                             else "late_missed_window"
                         )
+                        miss_reasons = ["missed_prediction_window_past_tolerance"]
+                        if self._paused_during_cutoff(exp.experiment_id, win.scheduled_cutoff_utc, cache=pause_cache):
+                            miss_reasons.append("paused_during_prediction_window")
                         rec_miss = self.ledger_store.record_eligibility_event(
                             experiment_id=exp.experiment_id,
                             canonical_ipo_id=res.canonical_ipo_id,
@@ -1247,7 +1370,7 @@ class ShadowScheduler:
                             eligibility_status="missed_prediction_window",
                             temporal_status=t_stat,
                             scheduled_cutoff_utc=win.scheduled_cutoff_utc.isoformat() if win.scheduled_cutoff_utc else None,
-                            reasons=["missed_prediction_window_past_tolerance"],
+                            reasons=miss_reasons,
                             recorded_at_utc=exp_now_dt,
                         )
                         self.scheduler_store.complete_window_lease(
@@ -1789,8 +1912,25 @@ class ShadowScheduler:
             "worker_id": self.worker_id,
             "recovery": recovery_res,
             "collection": collection_res.to_dict() if collection_res is not None else None,
+            "observed_bidding_ipos": _observed_bidding_ipos(collection_res, self.calendar),
             "tracked_ipos": len(resolutions),
+            "forecasts_committed": sum(1 for a in cycle_actions if a.get("action") == "committed"),
             "actions": cycle_actions,
             "diagnostics": internal_diagnostics,
             "telemetry": telemetry.to_dict(),
         })
+
+def _observed_bidding_ipos(result: CL.CollectionCycleResult | None, calendar: MS.MarketCalendar) -> int:
+    """Only the current successful batch can establish evidence of a bidding session."""
+    if (not result or not result.ok or result.failures or result.skipped or result.coalesced
+            or result.cache_stale or result.snapshots_inserted <= 0 or result.accepted_observations <= 0):
+        return 0
+    local = cutoffs.normalize_utc(result.collected_at_utc).astimezone(cutoffs.IST)
+    if not calendar.is_trading_day(local.date()) or not 10 <= local.hour < 17:
+        return 0
+    return sum(
+        1 for ipo in result.ipos
+        if ipo.status == "open" and ipo.open_date and ipo.close_date
+        and ipo.open_date <= local.date() <= ipo.close_date
+        and any(r is not None and r.value is not None for r in (ipo.sub or {}).values())
+    )

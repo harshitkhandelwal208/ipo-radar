@@ -248,12 +248,12 @@ def test_show_missing_history_is_a_note_not_a_failure(env):
     assert "no history yet: percentiles need `ipo data build`" in r.output
 
 
-def test_show_with_history_shows_percentiles(env):
+def test_show_with_history_explains_historical_comparison(env):
     env.history = history_frame()
     r = run(["--plain", "show", "tonbo"])
     assert r.exit_code == 0
-    assert "vs past: p73 means" in r.output
-    assert "p0" in r.output  # the Total figure is below every past main-board total
+    assert "Historical peers (not a forecast)" in r.output
+    assert "vs past: p73 means" not in r.output
 
 
 def test_show_json_is_valid_and_has_no_secret_fields(env):

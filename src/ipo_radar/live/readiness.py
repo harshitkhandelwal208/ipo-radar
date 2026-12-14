@@ -1,13 +1,16 @@
-"""Task 08B.1 — Structured offline operational readiness assessment.
+"""Task 08B.1 / 08F — Structured offline operational readiness and activation preflight.
 
-Evaluates 19 machine-readable checks across the research bundle, audited dataset, snapshot DB,
+Evaluates 23 machine-readable checks across the research bundle, audited dataset, snapshot DB,
 research ledger DB, experiment freeze/activation status, candidate fingerprint, timezone/calendar,
-scheduler configuration, and private storage permissions.
+scheduler configuration, private storage permissions, persisted live provider verification, market
+index freshness, seven-day operational soak, and private backup metadata, plus Task 08D/08E
+monitoring & governance status and precise blocker/next-action reporting.
 
 Strictly read-only and offline:
-- Never executes network requests.
+- Never executes network requests (`network_calls: 0`).
 - Never creates or mutates `research_ledger.sqlite`, `state.sqlite`, or `shadow_scheduler.sqlite`.
 - Never activates experiments or marks `operational_soak_complete` from synthetic simulation.
+- Never infers prior provider or restore verification is still valid without sufficient recorded evidence.
 """
 from __future__ import annotations
 
@@ -24,7 +27,16 @@ from typing import Any
 
 from ipo_radar import config
 from ipo_radar.data import context as ctx_mod, label_audit as LA
-from ipo_radar.live import _http, collection as CL, forecast_ledger as FL, shadow_scheduler as SS, snapshots, storage as ST
+from ipo_radar.live import (
+    _http,
+    collection as CL,
+    forecast_ledger as FL,
+    provider_verify as PV,
+    shadow_scheduler as SS,
+    snapshots,
+    soak as SK,
+    storage as ST,
+)
 from ipo_radar.model import (
     cutoffs,
     feature_groups as FG,
@@ -83,8 +95,13 @@ def _select_target_experiment(
 def _inspect_snapshot_db_readonly(db_path: Path) -> dict[str, Any]:
     if not db_path.exists():
         return {"exists": False, "integrity_ok": False, "schema_version": 0, "live_collection_started": False}
+    from ipo_radar.live import outcomes as OC
+
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        _, conn = OC._open_readonly_conn(db_path)
+        if conn is None:
+            return {"exists": False, "integrity_ok": False, "schema_version": 0, "live_collection_started": False}
+        with closing(conn):
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             ver = snapshots._current_version(conn)
             has_cov = snapshots._table_exists(conn, snapshots.COVERAGE_TABLE)
@@ -123,7 +140,7 @@ def _inspect_snapshot_db_readonly(db_path: Path) -> dict[str, Any]:
             "distinct_v2_dates": distinct_live_dates,
             "live_collection_started": v2_live_rows > 0 or cov_rows > 0,
         }
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OC.OutcomeError) as exc:
         return {
             "exists": True,
             "integrity_ok": False,
@@ -131,6 +148,623 @@ def _inspect_snapshot_db_readonly(db_path: Path) -> dict[str, Any]:
             "live_collection_started": False,
             "error": redact_diagnostic(f"{type(exc).__name__}: {exc}"),
         }
+
+
+def _sha256_file_readonly(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _inspect_backup_metadata_readonly(
+    backups_dir: Path,
+    db_targets: Mapping[str, Path],
+) -> dict[str, Any]:
+    """Read-only inspection of multi-DB backup bundles and persisted restore-verification metadata."""
+    from ipo_radar.live import backup as BK
+
+    initialized_dbs = [lbl for lbl, p in db_targets.items() if p.exists() and not p.is_symlink()]
+    if backups_dir.is_symlink():
+        return redact_mapping({
+            "backups_dir_exists": True,
+            "symlinks_safe": False,
+            "backup_bundle_present": False,
+            "bundle_count": 0,
+            "legacy_backup_files_count": 0,
+            "latest_bundle_name": None,
+            "latest_bundle_created_at_utc": None,
+            "manifest_valid": False,
+            "manifest_integrity_ok": False,
+            "covered_databases": [],
+            "missing_from_latest_backup": initialized_dbs,
+            "stale_relative_to_live_dbs": [],
+            "backup_covers_current_dbs": False,
+            "restore_verified_in_metadata": False,
+            "restore_verification_status": "unavailable_unsafe_backups_dir",
+            "status": "unsafe_symlink",
+            "errors": ["unsafe_symlink:backups_dir"],
+        })
+
+    if not backups_dir.exists() or not backups_dir.is_dir():
+        return redact_mapping({
+            "backups_dir_exists": False,
+            "symlinks_safe": True,
+            "backup_bundle_present": False,
+            "bundle_count": 0,
+            "legacy_backup_files_count": 0,
+            "latest_bundle_name": None,
+            "latest_bundle_created_at_utc": None,
+            "manifest_valid": False,
+            "manifest_integrity_ok": False,
+            "covered_databases": [],
+            "missing_from_latest_backup": initialized_dbs,
+            "stale_relative_to_live_dbs": [],
+            "backup_covers_current_dbs": False,
+            "restore_verified_in_metadata": False,
+            "restore_verification_status": "unavailable_no_backup_bundle",
+            "status": "no_multi_db_backup_bundle",
+            "errors": [],
+        })
+
+    legacy_bak_count = sum(
+        1 for p in backups_dir.iterdir()
+        if not p.is_symlink() and p.is_file() and ".bak" in p.name
+    )
+    bundle_dirs = sorted(
+        (p for p in backups_dir.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith(BK.BACKUP_BUNDLE_PREFIX)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    if not bundle_dirs:
+        return redact_mapping({
+            "backups_dir_exists": True,
+            "symlinks_safe": True,
+            "backup_bundle_present": False,
+            "bundle_count": 0,
+            "legacy_backup_files_count": legacy_bak_count,
+            "latest_bundle_name": None,
+            "latest_bundle_created_at_utc": None,
+            "manifest_valid": False,
+            "manifest_integrity_ok": False,
+            "covered_databases": [],
+            "missing_from_latest_backup": initialized_dbs,
+            "stale_relative_to_live_dbs": [],
+            "backup_covers_current_dbs": False,
+            "restore_verified_in_metadata": False,
+            "restore_verification_status": "unavailable_no_backup_bundle",
+            "status": "no_multi_db_backup_bundle",
+            "errors": [],
+        })
+
+    latest = bundle_dirs[0]
+    manifest_path = latest / BK.BACKUP_MANIFEST_NAME
+    errors: list[str] = []
+    manifest: dict[str, Any] | None = None
+    manifest_valid = False
+    if manifest_path.is_symlink():
+        errors.append("unsafe_symlink:backup_manifest.json")
+    elif not manifest_path.is_file():
+        errors.append("missing_backup_manifest")
+    else:
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("databases"), dict):
+                errors.append("invalid_backup_manifest_structure")
+            else:
+                manifest = loaded
+                manifest_valid = True
+        except Exception as exc:
+            errors.append(redact_diagnostic(f"corrupt_backup_manifest:{type(exc).__name__}"))
+
+    covered_dbs: list[str] = []
+    if manifest_valid and manifest is not None:
+        manifest_mtime_ns = manifest_path.stat().st_mtime_ns
+        db_specs = manifest.get("databases", {})
+        for lbl, spec in db_specs.items():
+            covered_dbs.append(str(lbl))
+            if not isinstance(spec, Mapping) or not spec.get("backup_filename"):
+                errors.append(f"invalid_backup_spec:{lbl}")
+                continue
+            bfile = latest / str(spec["backup_filename"])
+            if bfile.is_symlink():
+                errors.append(f"unsafe_symlink:backup_file:{lbl}")
+            elif not bfile.is_file():
+                errors.append(f"missing_backup_file:{lbl}")
+            else:
+                exp_bytes = spec.get("bytes")
+                if exp_bytes is not None and int(bfile.stat().st_size) != int(exp_bytes):
+                    errors.append(f"backup_size_mismatch:{lbl}")
+                exp_sha = str(spec.get("sha256") or "")
+                if not exp_sha or not hmac.compare_digest(_sha256_file_readonly(bfile), exp_sha):
+                    errors.append(f"backup_sha256_mismatch:{lbl}")
+        stale_dbs = [
+            lbl for lbl in initialized_dbs
+            if lbl in covered_dbs and db_targets[lbl].stat().st_mtime_ns > manifest_mtime_ns
+        ]
+    else:
+        manifest_mtime_ns = 0
+        stale_dbs = []
+
+    missing_dbs = [lbl for lbl in initialized_dbs if lbl not in covered_dbs]
+    manifest_integrity_ok = bool(manifest_valid and len(errors) == 0 and len(covered_dbs) > 0)
+    covers_current = bool(manifest_integrity_ok and not missing_dbs and not stale_dbs)
+
+    # Restore verification is ephemeral (`TemporaryDirectory`); do not infer it passed unless explicitly persisted
+    rv_meta = manifest.get("restore_verification") if (manifest_valid and manifest is not None) else None
+    restore_verified_in_metadata = bool(
+        manifest_integrity_ok
+        and covers_current
+        and isinstance(rv_meta, Mapping)
+        and rv_meta.get("verified") is True
+        and bool(rv_meta.get("verified_at_utc"))
+    )
+    if not manifest_valid:
+        rv_status = "unavailable_corrupt_backup_manifest"
+        b_status = "corrupt_backup_manifest"
+    elif errors:
+        rv_status = "unavailable_backup_integrity_error"
+        b_status = "backup_integrity_failed"
+    elif restore_verified_in_metadata:
+        rv_status = "verified_in_metadata"
+        b_status = "verified_current" if covers_current else "verified_stale"
+    else:
+        rv_status = "not_recorded_in_metadata"
+        b_status = "manifest_verified_current" if covers_current else "manifest_verified_needs_refresh"
+
+    return redact_mapping({
+        "backups_dir_exists": True,
+        "symlinks_safe": not any(e.startswith("unsafe_symlink") for e in errors),
+        "backup_bundle_present": True,
+        "bundle_count": len(bundle_dirs),
+        "legacy_backup_files_count": legacy_bak_count,
+        "latest_bundle_name": str(manifest.get("bundle_name") or latest.name) if manifest else latest.name,
+        "latest_bundle_created_at_utc": manifest.get("created_at_utc") if manifest else None,
+        "manifest_valid": manifest_valid,
+        "manifest_integrity_ok": manifest_integrity_ok,
+        "covered_databases": sorted(covered_dbs),
+        "missing_from_latest_backup": missing_dbs,
+        "stale_relative_to_live_dbs": stale_dbs,
+        "backup_covers_current_dbs": covers_current,
+        "restore_verified_in_metadata": restore_verified_in_metadata,
+        "restore_verification_status": rv_status,
+        "status": b_status,
+        "errors": errors,
+    })
+
+
+def _build_experiment_summary(
+    exps: Sequence[Mapping[str, Any]],
+    target_exp: Mapping[str, Any] | None,
+    *,
+    fp_ok: bool,
+) -> dict[str, Any]:
+    active_exps = [e for e in exps if e.get("status") == "ACTIVE"]
+    base: dict[str, Any] = {
+        "present": target_exp is not None,
+        "registered_count": len(exps),
+        "active_experiments_count": len(active_exps),
+        "active_experiment_present": len(active_exps) > 0,
+        "target_matches_validated_bundle": bool(fp_ok),
+    }
+    if target_exp is None:
+        base.update({
+            "experiment_id": None,
+            "name": None,
+            "status": None,
+            "protocol_version": None,
+            "bundle_version": None,
+            "bundle_sha256": None,
+            "dataset_sha256": None,
+            "source_fingerprint": None,
+            "primary_segment": None,
+            "primary_stage": None,
+            "planned_review_date": None,
+            "created_at_utc": None,
+            "activated_at_utc": None,
+            "protocol_checksum": None,
+        })
+        return base
+    base.update({
+        "experiment_id": target_exp.get("experiment_id"),
+        "name": target_exp.get("name"),
+        "status": target_exp.get("status"),
+        "protocol_version": target_exp.get("protocol_version"),
+        "bundle_version": target_exp.get("bundle_version"),
+        "bundle_sha256": target_exp.get("bundle_sha256"),
+        "dataset_sha256": target_exp.get("dataset_sha256"),
+        "source_fingerprint": target_exp.get("source_fingerprint"),
+        "primary_segment": target_exp.get("primary_segment"),
+        "primary_stage": target_exp.get("primary_stage"),
+        "planned_review_date": target_exp.get("planned_review_date"),
+        "created_at_utc": target_exp.get("created_at_utc"),
+        "activated_at_utc": target_exp.get("activated_at_utc"),
+        "protocol_checksum": target_exp.get("protocol_checksum"),
+    })
+    return base
+
+
+def _build_preflight_summary(
+    *,
+    by_id: Mapping[str, Mapping[str, Any]],
+    bundle_ok: bool,
+    dataset_ok: bool,
+    storage_info: Mapping[str, Any],
+    perm_ok: bool,
+    rdb_exists: bool,
+    rdb_integrity_ok: bool,
+    snap_avail_ok: bool,
+    snap_schema_ok: bool,
+    sch_info: Mapping[str, Any],
+    backup_status: Mapping[str, Any],
+    pv_info: Mapping[str, Any],
+    pv_ok: bool,
+    idx_fresh_ok: bool,
+    exps: Sequence[Mapping[str, Any]],
+    target_exp: Mapping[str, Any] | None,
+    exp_frozen_ok: bool,
+    exp_active_ok: bool,
+    fp_ok: bool,
+    experiment_id: str | None,
+    sch_ok: bool,
+    runtime_lock: Mapping[str, Any],
+    soak_info: Mapping[str, Any],
+    mon_gov: Mapping[str, Any],
+    ready_for_live_collection: bool,
+) -> dict[str, Any]:
+    blockers: list[dict[str, str]] = []
+
+    def _add_blocker(code: str, stage: str, detail: str, next_action: str) -> None:
+        blockers.append({"code": code, "stage": stage, "detail": detail, "next_action": next_action})
+
+    # 0. Static artifacts
+    if not bundle_ok:
+        _add_blocker(
+            "missing_or_invalid_research_bundle",
+            "artifacts",
+            str(by_id["research_bundle_exists"].get("failure_reason") or by_id["bundle_checksum_verified"].get("failure_reason") or "research bundle validation failed"),
+            "Verify Task 07D.1 research bundle and manifest before operator activation.",
+        )
+    if not dataset_ok:
+        _add_blocker(
+            "missing_or_invalid_historical_dataset",
+            "artifacts",
+            str(by_id["historical_dataset_integrity"].get("failure_reason") or "audited dataset missing or invalid"),
+            "Restore or rebuild `data/processed/ipos.audited-v2.parquet` and re-verify checksums.",
+        )
+
+    # 1. Storage, integrity, and permissions
+    if not storage_info.get("symlinks_safe"):
+        _add_blocker(
+            "unsafe_private_storage_symlink",
+            "storage",
+            f"Symlink policy violation: {storage_info.get('issues', [])}",
+            "Stop; inspect `$IPO_RADAR_CONFIG` and remove unexpected symlinks before touching storage.",
+        )
+    if not storage_info.get("ownership_ok"):
+        _add_blocker(
+            "private_storage_ownership_mismatch",
+            "storage",
+            f"UID ownership mismatch: {storage_info.get('issues', [])}",
+            "Stop; verify OS user ownership of `$IPO_RADAR_CONFIG` files before running repair.",
+        )
+    if not rdb_exists:
+        _add_blocker(
+            "missing_research_ledger",
+            "storage",
+            "`research_ledger.sqlite` does not exist yet.",
+            "Run `ipo research storage init --json` to initialize private storage additively.",
+        )
+    elif not rdb_integrity_ok:
+        _add_blocker(
+            "corrupt_or_unmigrated_research_ledger",
+            "storage",
+            str(by_id["research_db_integrity"].get("failure_reason") or "research ledger verification failed"),
+            "Stop; quarantine damaged DB and verify restore from a known-good backup bundle.",
+        )
+    if not sch_info.get("exists"):
+        _add_blocker(
+            "missing_scheduler_db",
+            "storage",
+            "`shadow_scheduler.sqlite` does not exist yet.",
+            "Run `ipo research storage init --json` to initialize private scheduler storage.",
+        )
+    elif not sch_info.get("integrity_ok"):
+        _add_blocker(
+            "corrupt_scheduler_db",
+            "storage",
+            "Existing `shadow_scheduler.sqlite` failed integrity check.",
+            "Stop; quarantine damaged scheduler DB and inspect backup bundles (`DISASTER_RECOVERY.md`).",
+        )
+    if not snap_avail_ok:
+        _add_blocker(
+            "missing_or_corrupt_snapshot_db",
+            "storage",
+            str(by_id["snapshot_db_available"].get("failure_reason") or "snapshot DB missing or corrupt"),
+            "Verify `state.sqlite` integrity or run additive `ipo research storage init --json` if absent.",
+        )
+    elif not snap_schema_ok:
+        _add_blocker(
+            "snapshot_db_unmigrated",
+            "storage",
+            str(by_id["snapshot_db_schema_version"].get("failure_reason") or "snapshot DB needs v2 migration"),
+            "Run `ipo research storage init --json` to apply additive v2 snapshot migration.",
+        )
+    if storage_info.get("symlinks_safe") and storage_info.get("ownership_ok") and not perm_ok:
+        _add_blocker(
+            "private_storage_permissions_noncompliant",
+            "storage",
+            f"Non-compliant POSIX modes: {storage_info.get('issues', [])}",
+            "Run `ipo research storage repair-permissions --json` to enforce `0700`/`0600` modes.",
+        )
+    if backup_status.get("errors"):
+        _add_blocker(
+            "corrupt_backup_bundle",
+            "backup",
+            f"Backup verification error(s): {backup_status.get('errors', [])}",
+            "Inspect backup bundle integrity and create a fresh verified backup before live activation.",
+        )
+
+    # 2. Provider verification (offline cache check only)
+    if not pv_info.get("exists"):
+        _add_blocker(
+            "missing_provider_verification",
+            "providers",
+            "`live-cache/provider_verification.json` is absent.",
+            "Run `ipo research collection verify-live --json` after storage prep.",
+        )
+    elif pv_info.get("reason") in ("missing_or_invalid_verification_timestamps", "future_verification_timestamp", "insufficient_provider_verification_evidence") or str(pv_info.get("reason") or "").startswith("corrupt_verification_record"):
+        _add_blocker(
+            "insufficient_provider_verification_evidence",
+            "providers",
+            f"Persisted provider evidence cannot establish current validity ({pv_info.get('reason')}).",
+            "Re-run `ipo research collection verify-live --json` and confirm `verified: true`.",
+        )
+    elif pv_info.get("expired"):
+        _add_blocker(
+            "expired_provider_verification",
+            "providers",
+            f"Provider verification expired at {pv_info.get('expires_at_utc')}.",
+            "Re-run `ipo research collection verify-live --json` before starting live cycles.",
+        )
+    elif not pv_ok:
+        _add_blocker(
+            "unhealthy_provider_verification",
+            "providers",
+            f"Cached provider verification status is {pv_info.get('status')!r}.",
+            "Diagnose provider health (`LIVE_PROVIDER_VERIFICATION.md`) and re-run `verify-live --json`.",
+        )
+
+    # 3. Experiment lifecycle
+    active_exps = [e for e in exps if e.get("status") == "ACTIVE"]
+    sel_exp_id = str(target_exp.get("experiment_id")) if target_exp else (experiment_id or "EXP_08B2_PRIMARY")
+    if target_exp is None:
+        _add_blocker(
+            "no_registered_experiment",
+            "experiment",
+            "No matching prospective experiment registered in `research_ledger.sqlite`.",
+            f"Run `ipo research experiments create --experiment-id {sel_exp_id} --json`.",
+        )
+    else:
+        if not exp_frozen_ok:
+            _add_blocker(
+                "experiment_not_frozen",
+                "experiment",
+                f"Experiment `{sel_exp_id}` is `{target_exp.get('status')}` (must be FROZEN before activation).",
+                f"Run `ipo research experiments freeze {sel_exp_id} --json`.",
+            )
+        elif not exp_active_ok:
+            _add_blocker(
+                "experiment_not_activated",
+                "experiment",
+                f"Experiment `{sel_exp_id}` is `{target_exp.get('status')}` (requires explicit activation).",
+                f"Run `ipo research experiments activate {sel_exp_id} --reason \"Authorized operator start\" --json`.",
+            )
+        if not fp_ok:
+            _add_blocker(
+                "candidate_fingerprint_mismatch",
+                "experiment",
+                str(by_id["candidate_fingerprint_match"].get("failure_reason") or "bundle fingerprint mismatch"),
+                "Do not force activation; register an experiment directly from the validated `07d.1` bundle.",
+            )
+        if experiment_id is None and len(active_exps) > 1:
+            _add_blocker(
+                "multiple_active_experiments_ambiguous",
+                "experiment",
+                f"Multiple ACTIVE experiments found ({[e.get('experiment_id') for e in active_exps]}).",
+                "Pass explicit `--experiment-id <ID>` to target one ACTIVE experiment cleanly.",
+            )
+
+    # 4. Scheduler health & runtime lock
+    if not sch_ok:
+        _add_blocker(
+            "scheduler_configuration_or_internal_error",
+            "scheduler",
+            str(by_id["scheduler_configured"].get("failure_reason") or "scheduler check failed"),
+            "Inspect `ipo research scheduler status --json` diagnostics before starting live runs.",
+        )
+    if runtime_lock.get("lock_held"):
+        _add_blocker(
+            "scheduler_runtime_lock_held",
+            "scheduler",
+            f"Single-instance `shadow_scheduler.pid.lock` is held ({runtime_lock.get('lock_metadata')}).",
+            "Do not launch a duplicate worker; inspect `ipo research scheduler status --json`.",
+        )
+    if runtime_lock.get("stop_requested"):
+        _add_blocker(
+            "scheduler_stop_sentinel_present",
+            "scheduler",
+            "Graceful stop sentinel `shadow_scheduler.stop` is present.",
+            "Confirm no active scheduler is stopping before removing stale sentinel.",
+        )
+
+    # Advisories & evidence limitations (never mask missing genuine evidence)
+    advisories: list[str] = []
+    if not backup_status.get("backup_bundle_present"):
+        advisories.append("no_multi_db_backup_bundle")
+    elif not backup_status.get("backup_covers_current_dbs"):
+        advisories.append("backup_may_be_stale_for_current_dbs")
+    if not backup_status.get("restore_verified_in_metadata"):
+        advisories.append("restore_verification_not_recorded_in_metadata")
+    if pv_info.get("exists") and pv_info.get("verified") and pv_info.get("missing_providers"):
+        advisories.append("partial_provider_verification_coverage")
+    if not idx_fresh_ok:
+        advisories.append("market_index_history_stale")
+    soak_status = str(soak_info.get("soak_status") or "not_started")
+    if soak_status == "not_started":
+        advisories.append("operational_soak_not_started")
+    elif not soak_info.get("operational_soak_complete"):
+        advisories.append("operational_soak_incomplete")
+    if not mon_gov.get("genuine_prospective_records_present"):
+        advisories.append("no_genuine_prospective_records")
+    if mon_gov.get("review_state") != "reviewable":
+        advisories.append("insufficient_evaluation_evidence")
+
+    blocker_codes = list(dict.fromkeys(b["code"] for b in blockers))
+    ready_for_activation = bool(ready_for_live_collection and len(blockers) == 0)
+
+    # Next concrete operator action in documented Mode B order
+    if blockers:
+        first_b = blockers[0]
+        if first_b["code"] in (
+            "unsafe_private_storage_symlink",
+            "private_storage_ownership_mismatch",
+            "corrupt_or_unmigrated_research_ledger",
+            "corrupt_scheduler_db",
+            "corrupt_backup_bundle",
+        ):
+            next_action = {
+                "step": "stop_and_recover",
+                "summary": first_b["detail"],
+                "command": "ipo research storage inspect --json",
+                "mutates_storage": False,
+                "makes_network_calls": False,
+            }
+        elif first_b["code"] in ("missing_research_ledger", "missing_scheduler_db", "missing_or_corrupt_snapshot_db", "snapshot_db_unmigrated"):
+            next_action = {
+                "step": "step_1_storage_init",
+                "summary": "Initialize missing private research storage additively and preserve existing snapshots.",
+                "command": "ipo research storage init --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        elif first_b["code"] == "private_storage_permissions_noncompliant":
+            next_action = {
+                "step": "step_1_repair_permissions",
+                "summary": "Tighten private directory (0700) and SQLite/sidecar file (0600) permissions.",
+                "command": "ipo research storage repair-permissions --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        elif first_b["stage"] == "providers" and not backup_status.get("backup_covers_current_dbs"):
+            next_action = {
+                "step": "step_1_backup_and_verify_restore",
+                "summary": "Create a WAL-safe multi-DB backup and verify restore in isolation before live network verification.",
+                "command": "ipo research storage backup --json && ipo research storage verify-restore --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        elif first_b["stage"] == "providers":
+            next_action = {
+                "step": "step_2_verify_live_providers",
+                "summary": "Verify authorized NSE, Chittorgarh, and NSE index endpoints with live requests.",
+                "command": "ipo research collection verify-live --json",
+                "mutates_storage": True,
+                "makes_network_calls": True,
+            }
+        elif first_b["code"] == "no_registered_experiment":
+            next_action = {
+                "step": "step_3_create_experiment",
+                "summary": "Register an immutable DRAFT prospective experiment anchored to the validated 07d.1 bundle.",
+                "command": f"ipo research experiments create --experiment-id {sel_exp_id} --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        elif first_b["code"] == "experiment_not_frozen":
+            next_action = {
+                "step": "step_3_freeze_experiment",
+                "summary": "Validate and freeze the registered experiment protocol.",
+                "command": f"ipo research experiments validate {sel_exp_id} --json && ipo research experiments freeze {sel_exp_id} --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        elif first_b["code"] == "experiment_not_activated":
+            next_action = {
+                "step": "step_3_activate_experiment",
+                "summary": "Explicitly activate the FROZEN experiment for shadow logging.",
+                "command": f"ipo research experiments activate {sel_exp_id} --reason \"Authorized operator prospective collection start\" --json",
+                "mutates_storage": True,
+                "makes_network_calls": False,
+            }
+        else:
+            next_action = {
+                "step": f"resolve_{first_b['stage']}",
+                "summary": first_b["detail"],
+                "command": first_b["next_action"],
+                "mutates_storage": False,
+                "makes_network_calls": False,
+            }
+    elif not backup_status.get("backup_covers_current_dbs"):
+        next_action = {
+            "step": "step_1_backup_recommended_before_live",
+            "summary": "Activation prerequisites are met; create a fresh multi-DB backup and verify restore before starting the soak.",
+            "command": "ipo research storage backup --json && ipo research storage verify-restore --json",
+            "mutates_storage": True,
+            "makes_network_calls": False,
+        }
+    elif soak_status in ("not_started", "stopped"):
+        next_action = {
+            "step": "step_5_start_soak_and_first_cycle",
+            "summary": "Start the persistent 7-day real-clock operational soak and run the first live scheduler cycle.",
+            "command": (
+                f"ipo research soak start --experiment-id {sel_exp_id} --notes \"Initial 7-day operational soak\" --json "
+                f"&& ipo research scheduler run-once --live --force-poll --experiment-id {sel_exp_id} --json"
+            ),
+            "mutates_storage": True,
+            "makes_network_calls": True,
+        }
+    elif not soak_info.get("operational_soak_complete"):
+        next_action = {
+            "step": "step_5_continue_soak",
+            "summary": "Continue live scheduler polling until >= 7.0 real days and >= 1 live IPO bidding session complete.",
+            "command": f"ipo research scheduler run --live --experiment-id {sel_exp_id} --poll-interval 300 --json",
+            "mutates_storage": True,
+            "makes_network_calls": True,
+        }
+    else:
+        next_action = {
+            "step": "step_6_soak_verified_review_monitoring",
+            "summary": "Operational soak verified; inspect monitoring report and checkpoint governance review.",
+            "command": f"ipo research monitor review --experiment-id {sel_exp_id} --json",
+            "mutates_storage": False,
+            "makes_network_calls": False,
+        }
+
+    limitations = [
+        "Operational readiness and seven-day soak completion do not establish predictive accuracy or authorize model promotion (`promotion_decision: \"none\"`).",
+        "Isolated `storage verify-restore` checks are ephemeral and are not inferred as valid unless recorded in backup metadata.",
+    ]
+    if not idx_fresh_ok:
+        limitations.append(
+            "Historical index Parquet is stale relative to current trading dates; live inference operates under the bundle's `missing_context_policy` (`NaN` + `market_context_stale_or_missing`) until daily live closes accumulate."
+        )
+    if not mon_gov.get("genuine_prospective_records_present"):
+        limitations.append("Zero genuine prospective forecast or outcome records exist; empirical evaluation remains blocked.")
+
+    return {
+        "preflight_version": "08f-activation-preflight-v1",
+        "offline_only": True,
+        "network_calls": 0,
+        "mutated": False,
+        "preflight_status": "ready_for_live_activation_cycle" if ready_for_activation else "blocked",
+        "ready_for_operator_activation": ready_for_activation,
+        "blocker_reason_codes": blocker_codes,
+        "blockers": blockers,
+        "advisory_codes": advisories,
+        "evidence_limitations": limitations,
+        "next_operator_action": next_action,
+    }
 
 
 def evaluate_readiness(
@@ -143,9 +777,15 @@ def evaluate_readiness(
     config_file: Path | None = None,
     config_dir: Path | None = None,
     experiment_id: str | None = None,
+    live_cache_dir: Path | None = None,
+    backups_dir: Path | None = None,
+    indices_parquet: Path | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compute structured offline readiness across all operational prerequisites (zero network/writes)."""
-    use_default_dir = all(x is None for x in (config_dir, research_db, state_db, scheduler_db, config_file))
+    """Compute structured offline readiness and Task 08F activation preflight (zero network/writes)."""
+    use_default_dir = all(
+        x is None for x in (config_dir, research_db, state_db, scheduler_db, config_file, live_cache_dir, backups_dir)
+    )
     bdir = Path(bundle_dir or DEFAULT_RESEARCH_BUNDLE_DIR)
     rdb = Path(research_db or (Path(config_dir) / "research_ledger.sqlite" if config_dir is not None else config.RESEARCH_DB))
     sdb = Path(state_db or (Path(config_dir) / "state.sqlite" if config_dir is not None else config.STATE_DB))
@@ -154,6 +794,17 @@ def evaluate_readiness(
     cfg_file = Path(config_file) if config_file is not None else (
         Path(config_dir) / "alerts.toml" if config_dir is not None else Path(config.CONFIG_FILE)
     )
+    lc_dir = (
+        Path(live_cache_dir)
+        if live_cache_dir is not None
+        else (Path(config_dir) / "live-cache" if config_dir is not None else (rdb.parent / "live-cache" if not use_default_dir else config.LIVE_CACHE))
+    )
+    bak_dir = (
+        Path(backups_dir)
+        if backups_dir is not None
+        else (Path(config_dir) / "backups" if config_dir is not None else (rdb.parent / "backups" if not use_default_dir else (config.CONFIG_DIR / "backups")))
+    )
+    rt_dir = Path(config_dir) if config_dir is not None else (config.CONFIG_DIR if use_default_dir else rdb.parent)
 
     checks: list[dict[str, Any]] = []
 
@@ -452,8 +1103,9 @@ def evaluate_readiness(
 
     cal_ok = False
     cal_meta: dict[str, Any] = {}
+    cal = MS.MarketCalendar()
     try:
-        cal = MS.load_market_calendar()
+        cal = MS.load_market_calendar(config_dir=config_dir if not use_default_dir else None)
         cal_meta = cal.metadata()
         cal_ok = cal.timezone_name == "Asia/Kolkata" and bool(cal.version)
     except (OSError, ValueError) as exc:
@@ -544,6 +1196,96 @@ def evaluate_readiness(
         action=None if perm_ok else "Run `ipo research storage repair-permissions --json`",
     ))
 
+    # 20-22. Persisted live provider verification, market index freshness, and operational soak (strictly read-only)
+    eval_dt = cutoffs.normalize_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    pv_info = PV.read_provider_verification_readonly(live_cache_dir=lc_dir, now_utc=eval_dt)
+    pv_ok = bool(pv_info.get("verified"))
+    if not pv_info.get("exists"):
+        provider_readiness = "pending_live_verification"
+    elif pv_info.get("expired"):
+        provider_readiness = "expired"
+    else:
+        provider_readiness = str(pv_info.get("status") or "verification_pending")
+
+    checks.append(_check_entry(
+        "live_provider_verified",
+        "Authorized live provider verification",
+        pv_ok,
+        status="pass" if pv_ok else "pending",
+        detail=(
+            f"status={pv_info.get('status')} verified_at={pv_info.get('verified_at_utc')}"
+            if pv_ok
+            else f"status={provider_readiness}"
+        ),
+        failure_reason=None if pv_ok else (pv_info.get("reason") or f"provider_verification:{provider_readiness}"),
+        action=None if pv_ok else "Run `ipo research collection verify-live --json` after explicit activation approval",
+    ))
+
+    idx_info = ctx_mod.inspect_market_index_readiness(
+        indices_path=indices_parquet,
+        live_cache_path=lc_dir / ctx_mod.LIVE_INDEX_CACHE_FILENAME,
+        now_utc=eval_dt,
+        holidays=cal.holidays,
+        special_trading_days=cal.special_trading_days,
+    )
+    idx_fresh_ok = bool(idx_info.get("recent_history_complete"))
+    checks.append(_check_entry(
+        "market_index_freshness",
+        "Point-in-time market index freshness",
+        idx_fresh_ok,
+        status="pass" if idx_fresh_ok else "pending",
+        detail=(
+            f"status={idx_info.get('status')} latest={idx_info.get('latest_market_date')} fresh={idx_info.get('fresh')}"
+        ),
+        failure_reason=None if idx_fresh_ok else (
+            f"index history {idx_info.get('status')} ({idx_info.get('missing_context_policy')}); "
+            "live model operates under explicit missing-context policy"
+        ),
+        action=None if idx_fresh_ok else "Populate daily completed index sessions or keep missing-context policy active",
+    ))
+
+    soak_info = SK.evaluate_soak_readonly(
+        scheduler_db=sch_db,
+        research_db=rdb,
+        state_db=sdb,
+        now_utc=eval_dt,
+    )
+    soak_ok = bool(soak_info.get("operational_soak_complete"))
+    checks.append(_check_entry(
+        "operational_soak_verified",
+        "Seven-day operational soak completion",
+        soak_ok,
+        status="pass" if soak_ok else ("fail" if soak_info.get("soak_status") == "failed" else "pending"),
+        detail=(
+            f"soak_status={soak_info.get('soak_status')} elapsed_days={soak_info.get('elapsed_days', 0.0)}"
+        ),
+        failure_reason=None if soak_ok else (
+            ", ".join(soak_info.get("failure_reasons") or soak_info.get("pending_reasons") or ["soak_not_completed"])
+        ),
+        action=None if soak_ok else "Maintain continuous real-time shadow collection for >=7 days across >=1 live IPO session",
+    ))
+
+    backup_status = _inspect_backup_metadata_readonly(
+        bak_dir,
+        {"research_db": rdb, "state_db": sdb, "scheduler_db": sch_db},
+    )
+    bak_ok = bool(backup_status.get("backup_covers_current_dbs"))
+    checks.append(_check_entry(
+        "private_backup_metadata",
+        "Private backup & restore metadata",
+        bak_ok,
+        status="fail" if backup_status.get("errors") else ("pass" if bak_ok else "pending"),
+        detail=(
+            f"status={backup_status.get('status')} restore={backup_status.get('restore_verification_status')} "
+            f"bundles={backup_status.get('bundle_count', 0)} legacy_bak={backup_status.get('legacy_backup_files_count', 0)}"
+        ),
+        failure_reason=None if bak_ok else (
+            ", ".join(backup_status.get("errors") or [])
+            or str(backup_status.get("status") or "no_multi_db_backup_bundle")
+        ),
+        action=None if (bak_ok and backup_status.get("restore_verified_in_metadata")) else "Run `ipo research storage backup --json && ipo research storage verify-restore --json`",
+    ))
+
     by_id = {c["id"]: c for c in checks}
     bundle_ok = all(
         by_id[k]["ok"]
@@ -582,26 +1324,98 @@ def evaluate_readiness(
         and by_id["candidate_fingerprint_match"]["ok"]
         and by_id["scheduler_configured"]["ok"]
     )
-    # Offline readiness never verifies live providers or sets ready_for_live_collection=True
-    ready_for_live_collection = False
-    operational_soak_complete = False
+    sch_db_ready = bool(sch_info.get("exists") and sch_info.get("integrity_ok"))
+    ready_for_live_collection = bool(ready_for_shadow_logging and sch_db_ready and pv_ok)
+    operational_soak_complete = soak_ok
+
+    from ipo_radar.live import governance as GOV, monitoring as MON, outcomes as OC, runtime as RT
+
+    oc_info = OC.summarize_reconciliation_readonly(rdb)
+    sel_exp_id = str(target_exp.get("experiment_id")) if target_exp is not None else experiment_id
+    runtime_lock = RT.inspect_runtime_lock_readonly(rt_dir)
+    exp_summary = _build_experiment_summary(exps, target_exp, fp_ok=fp_ok)
+
+    mon_status = MON.build_monitoring_status(rdb, experiment_id=sel_exp_id)
+    gov_review = GOV.build_checkpoint_review(
+        rdb,
+        experiment_id=sel_exp_id,
+        ipos_path=hist_path,
+        include_historical_comparator=False,
+    )
+    gov_counts = gov_review.get("cohort_counts") or {}
+    mon_gov = {
+        "contract_version": gov_review.get("contract_version"),
+        "exists": bool(gov_review.get("exists")),
+        "integrity_verified": bool(gov_review.get("integrity_verified")),
+        "review_state": gov_review.get("review_state"),
+        "report_status": gov_review.get("report_status"),
+        "genuine_prospective_records_present": bool(mon_status.get("genuine_prospective_records_present", False)),
+        "eligible_windows": int(gov_counts.get("eligible_windows", 0)),
+        "completed_evaluation_pairs": int(gov_counts.get("completed_evaluation_pairs", 0)),
+        "disposition_count": int(gov_review.get("disposition_count", 0)),
+        "latest_disposition": gov_review.get("latest_disposition"),
+        "promotion_decision": gov_review.get("promotion_decision", "none"),
+        "evidence_sufficient_for_performance_claims": bool(
+            gov_review.get("evidence_sufficient_for_performance_claims", False)
+        ),
+        "available_evidence": list(gov_review.get("available_evidence") or []),
+        "missing_evidence": list(gov_review.get("missing_evidence") or []),
+        "cohort_claim_statement": gov_review.get("cohort_claim_statement"),
+    }
+
+    preflight = _build_preflight_summary(
+        by_id=by_id,
+        bundle_ok=bundle_ok,
+        dataset_ok=dataset_ok,
+        storage_info=storage_info,
+        perm_ok=perm_ok,
+        rdb_exists=rdb_exists,
+        rdb_integrity_ok=rdb_integrity_ok,
+        snap_avail_ok=snap_avail_ok,
+        snap_schema_ok=snap_schema_ok,
+        sch_info=sch_info,
+        backup_status=backup_status,
+        pv_info=pv_info,
+        pv_ok=pv_ok,
+        idx_fresh_ok=idx_fresh_ok,
+        exps=exps,
+        target_exp=target_exp,
+        exp_frozen_ok=exp_frozen_ok,
+        exp_active_ok=exp_active_ok,
+        fp_ok=fp_ok,
+        experiment_id=experiment_id,
+        sch_ok=sch_ok,
+        runtime_lock=runtime_lock,
+        soak_info=soak_info,
+        mon_gov=mon_gov,
+        ready_for_live_collection=ready_for_live_collection,
+    )
 
     return redact_mapping({
         "offline_only": True,
         "network_calls": 0,
-        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+        "checked_at_utc": eval_dt.isoformat(),
         "live_collection_started": bool(snap_info.get("live_collection_started", False)),
-        "provider_readiness": "pending_live_verification",
+        "provider_readiness": provider_readiness,
         "ready_for_offline_simulation": ready_for_offline_simulation,
         "ready_for_experiment_registration": ready_for_experiment_registration,
         "ready_for_shadow_logging": ready_for_shadow_logging,
         "ready_for_live_collection": ready_for_live_collection,
         "operational_soak_complete": operational_soak_complete,
+        "preflight": preflight,
         "checks": checks,
         "research_bundle": bundle_info,
+        "experiment": exp_summary,
         "research_ledger": ledger_info,
         "snapshot_db": snap_info,
         "scheduler_state": sch_info,
+        "runtime_lock": runtime_lock,
         "storage": storage_info,
+        "backup_status": backup_status,
         "calendar": cal_meta,
+        "provider_verification": pv_info,
+        "index_readiness": idx_info,
+        "operational_soak": soak_info,
+        "outcome_reconciliation": oc_info,
+        "monitoring_governance": mon_gov,
     })

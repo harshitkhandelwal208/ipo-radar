@@ -1,4 +1,5 @@
-import type { Ipo } from "../lib/api";
+import { useEffect, useState } from "react";
+import { api, type Ipo, type DemandTimeline } from "../lib/api";
 import {
   count,
   crore,
@@ -26,6 +27,17 @@ function points(value: number): string {
 }
 
 export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
+  const [demand, setDemand] = useState<DemandTimeline | null>(null);
+  const [demandError, setDemandError] = useState<string | null>(null);
+  useEffect(() => {
+    setDemand(null); setDemandError(null);
+    if (!ipo) return;
+    const controller = new AbortController();
+    api.timeline(ipo.ipo_id, controller.signal).then(setDemand).catch((error: Error) => {
+      if (!controller.signal.aborted) setDemandError(error.message);
+    });
+    return () => controller.abort();
+  }, [ipo?.ipo_id]);
   if (!ipo) {
     return (
       <aside className="detail" aria-label="Issue detail">
@@ -195,6 +207,25 @@ export function DetailPanel({ ipo }: { ipo: Ipo | null }) {
           ))}
         </tbody>
       </table>
+
+      <SectionHead index="03a" title="Demand timeline" />
+      <p className="note">Stored category observations. Velocity suppressed until comparable regular session intervals are established. Missing readings stay missing.</p>
+      {demandError ? <p className="note warn-text">Timeline unavailable: {demandError}</p> : !demand ? <p className="muted-line">Loading stored readings…</p> : <>
+        <p className="note">{demand.source} · {demand.stale ? "stale cache" : "cache available"} · {demand.coverage_gaps.length} recorded gaps. Unrecorded intervals are not proof of complete coverage.</p>
+        {!demand.readings.length ? <p className="muted-line">No stored readings; category history unavailable.</p> : <table className="mini"><thead><tr><th>Category / session</th><th>Reading</th><th>Age / source</th></tr></thead><tbody>
+          {demand.readings.slice(-24).map((row, index) => <tr key={index}>
+            <td>{row.category}<br />{row.session_ist}<br />{row.observed_at_utc ?? "Unknown time"}</td>
+            <td>{row.missing ? "Missing" : `${row.value ?? "—"}${row.unit ?? ""}`}<br />Change: {row.change === null ? "Unavailable" : row.change.toFixed(2)}</td>
+            <td>{row.age_seconds === null ? "Unknown age" : `${Math.round(row.age_seconds / 60)} min`}<br />{row.provider}</td>
+          </tr>)}
+        </tbody></table>}
+      </>}
+      <SectionHead index="03b" title="Historical peers · not a forecast" />
+      {ipo.historical_peers ? <>
+        <p className="note">{ipo.historical_peers.stage} · {ipo.historical_peers.count} matches (minimum {ipo.historical_peers.minimum_matches}). {ipo.historical_peers.criteria}</p>
+        <p className="note">{ipo.historical_peers.reason}</p>
+        {ipo.historical_peers.distribution ? <p className="note">Past listing-open returns: {Object.entries(ipo.historical_peers.distribution).map(([key, value]) => `${key}: ${value.toFixed(1)}%`).join(" · ")}. Negative outcomes: {ipo.historical_peers.negative_count} ({ipo.historical_peers.negative_pct?.toFixed(1)}%). {ipo.historical_peers.subscription_percentile !== null ? `Completed-session total subscription p${ipo.historical_peers.subscription_percentile}.` : "No comparable target subscription reading."}</p> : null}
+      </> : <p className="muted-line">Historical comparison unavailable.</p>}
 
       <SectionHead index="04" title="Risk flags" right={`${flags.length + warnings.length}`} />
       {flags.length || warnings.length ? (

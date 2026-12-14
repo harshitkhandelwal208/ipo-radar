@@ -19,6 +19,7 @@ import math
 import re
 import threading
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -91,12 +92,12 @@ def _classify(sr: str | None, category: str) -> str | None:
     return None
 
 
-IST = timezone(timedelta(hours=5, minutes=30))  # NSE's own clock; its updateTime carries no zone
+IST = ZoneInfo("Asia/Kolkata")  # NSE's own clock; its updateTime carries no zone
 _UPDATED = re.compile(r"(\d{1,2}-[A-Za-z]{3}-\d{4})\s+(\d{1,2}:\d{2}:\d{2})")
 
 
 def _parse_update_time(update: object) -> datetime | None:
-    """Parse NSE updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs') as IST, or None if absent/invalid."""
+    """Parse NSE updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs') as Asia/Kolkata (IST), or None if absent/invalid."""
     m = _UPDATED.search(update) if isinstance(update, str) else None
     if m:
         try:
@@ -131,6 +132,10 @@ def parse_bid_details(payload: object, symbol: str, fetched_at: datetime) -> dic
         raise SourceError(f"nse: bid-details for {symbol} has no 'data' list (layout changed?)")
     update = payload.get("updateTime")
     source_ts = _parse_update_time(update)
+    if isinstance(update, str) and update.strip() not in ("", "-") and source_ts is None:
+        raise SourceError(f"nse: unreadable updateTime for {symbol}: {update!r} (layout changed?)")
+    if update is not None and not isinstance(update, str):
+        raise SourceError(f"nse: unreadable updateTime for {symbol}: {update!r} (layout changed?)")
     sampled = source_ts if source_ts is not None else fetched_at
     out: dict[str, Sourced] = {}
     for row in payload["data"]:
@@ -271,7 +276,7 @@ def fetch(client: httpx.Client | None = None, today: date | None = None) -> list
 
 
 def _fetch(client: httpx.Client, today: date) -> list[LiveIPO]:
-    fetched_at = datetime.now().astimezone()
+    fetched_at = datetime.now(IST)
     _warm(client)
     current_raw = _api_json(client, CURRENT)
     _http.save_raw(SOURCE, "ipo-current-issue.json", json.dumps(current_raw).encode())

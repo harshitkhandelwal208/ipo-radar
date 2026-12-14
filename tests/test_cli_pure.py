@@ -105,14 +105,10 @@ def test_timeline_phase_and_min_retail():
     assert a.issue.size_cr == 852.0
 
 
-def test_subscription_percentiles_use_same_segment_only():
+def test_legacy_final_totals_do_not_rank_live_intraday_subscriptions():
     a = build_analysis(tonbo(), None, now=now(), history=history_frame())
-    total = a.sub("sub_total")
-    # six main-board past totals (SME rows excluded): none is at or below 0.8x, so p0
-    assert total.pctile == 0 and total.pctile_n == 6
-    # NII 1.2x: only the past 1.1x is at or below it, so 1 of 6 is p17 (SME rows would have changed this)
-    nii = a.sub("sub_nii")
-    assert nii.pctile == 17 and nii.pctile_n == 6
+    assert all(row.pctile is None and row.pctile_n == 0 for row in a.subs)
+    assert a.historical_peers["distribution"] is None
 
 
 def test_no_model_caveat_marks_the_median_as_the_headline():

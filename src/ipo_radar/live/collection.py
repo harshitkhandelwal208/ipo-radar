@@ -386,7 +386,12 @@ class CollectionOrchestrator:
         self.cfg = cfg or CollectionConfig()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._sleep = sleep_fn or time.sleep
-        self.calendar = calendar or MS.load_market_calendar()
+        if calendar is not None:
+            self.calendar = calendar
+        elif self.cfg.state_db is not None and Path(self.cfg.state_db).resolve().parent != Path(config.CONFIG_DIR).resolve():
+            self.calendar = MS.load_market_calendar(config_dir=Path(self.cfg.state_db).resolve().parent)
+        else:
+            self.calendar = MS.load_market_calendar()
         self.rate_limiter = ProviderRateLimiter(clock=self._clock, sleep_fn=self._sleep)
         self.health: dict[str, ProviderHealthState] = {
             p.policy.name: ProviderHealthState(name=p.policy.name) for p in self.providers

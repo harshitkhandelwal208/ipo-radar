@@ -206,6 +206,29 @@ def _row_cutoff_utc(row_open, row_close, row_listing, stage: str, *, holidays: C
     return pts[stage].cutoff_utc
 
 
+def outcome_timestamps_utc(df: pd.DataFrame) -> list[datetime | None]:
+    """Use scheduled times for historical rows only. Prospective labels need known availability."""
+    if "listing_date" not in df:
+        return [None] * len(df)
+    scheduled = [cutoffs.listing_outcome_available_utc(d) for d in df["listing_date"]]
+    if "_outcome_available_utc" not in df and "_outcome_id" not in df:
+        return scheduled
+    observed = df.get("_outcome_available_utc", [None] * len(df))
+    identities = df.get("_outcome_id", [None] * len(df))
+    result = []
+    for schedule, raw, event in zip(scheduled, observed, identities):
+        if pd.isna(raw):
+            result.append(schedule if pd.isna(event) else None)
+            continue
+        try:
+            known = cutoffs.normalize_utc(raw)
+        except (ValueError, TypeError, OverflowError):
+            result.append(None)
+            continue
+        result.append(max(schedule, known) if schedule else None)
+    return result
+
+
 def compute_historical_regime(
     target_rows: pd.DataFrame,
     history: pd.DataFrame | None,
@@ -235,7 +258,7 @@ def compute_historical_regime(
     h["_cid"] = [canonical_ipo_id(x) for x in h["ipo_id"]]
     h["_open_gain"] = pd.to_numeric(h[TARGET_OPEN], errors="coerce")
     h["_sub_log"] = _log(h["sub_total"]) if "sub_total" in h.columns else np.nan
-    h["_list_utc"] = [cutoffs.listing_outcome_available_utc(d) for d in h["listing_date"]]
+    h["_list_utc"] = outcome_timestamps_utc(h)
     h = h[h["_seg"].notna() & h["_list_utc"].notna()].copy()
     if h.empty:
         return out

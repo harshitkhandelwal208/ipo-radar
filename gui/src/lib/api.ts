@@ -68,6 +68,7 @@ export interface Ipo {
   flags: Flag[];
   warnings: string[];
   sources: string[];
+  historical_peers?: { stage: string; count: number; minimum_matches: number; criteria: string; reason: string | null; distribution: Record<string, number> | null; negative_count: number | null; negative_pct: number | null; subscription_percentile: number | null };
   summary: string;
 }
 
@@ -177,7 +178,13 @@ async function request<T>(url: string, signal?: AbortSignal): Promise<T> {
   return body as T;
 }
 
+export interface DemandTimeline {
+  readings: { category: string; value: number | null; unit: string; provider: string; observed_at_utc: string | null; session_ist: string; age_seconds: number | null; missing: boolean; change: number | null }[];
+  coverage_gaps: unknown[]; stale: boolean; source: string;
+}
+
 export const api = {
+  timeline: (id: string, signal?: AbortSignal) => request<DemandTimeline>(`/api/ipos/${encodeURIComponent(id)}/timeline`, signal),
   dashboard: (refresh = false, signal?: AbortSignal) =>
     request<Dashboard>(`/api/dashboard${refresh ? "?refresh=1" : ""}`, signal),
   history: (

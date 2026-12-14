@@ -135,6 +135,7 @@ class Analysis:
     summary: str
     contract_version: int = CONTRACT_VERSION
     schema_version: int = CONTRACT_VERSION
+    historical_peers: dict = dataclasses.field(default_factory=dict)
     provenance: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def sub(self, key: str) -> SubRow | None:
@@ -307,7 +308,9 @@ def build_analysis(ipo: LiveIPO, pred: Prediction | None, *, now: datetime,
     """`now` must be timezone-aware in IST; the day-count logic uses its date. `unused` gives the reason, per stage,
     that the model is worse than the historical median (see cli.model_rules)."""
     today = now.date()
-    seg = _segment(history, ipo.market)
+    from ipo_radar.cli.workflows import historical_peers
+    peers = historical_peers(ipo, history, now)
+    seg = None  # Legacy all-stage ranks are unsupported; use the matched-session workflow.
     issue = _issue(ipo)
     subs = _subs(ipo, seg)
     model = None
@@ -320,6 +323,7 @@ def build_analysis(ipo: LiveIPO, pred: Prediction | None, *, now: datetime,
         timeline=_timeline(ipo, today), issue=issue, subs=subs, model=model, flags=flags,
         warnings=[redact_diagnostic(w) for w in ipo.warnings], sources=list(ipo.sources),
         summary=_summary(model, subs, flags),
+        historical_peers=peers,
         provenance=dict(ipo.provenance),
     )
 

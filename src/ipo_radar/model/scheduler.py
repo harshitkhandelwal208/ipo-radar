@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+import tomllib
 from typing import Any
 
 from ipo_radar import config
@@ -18,6 +20,29 @@ from ipo_radar.schema import LiveIPO
 
 CALENDAR_CONFIG_VERSION = "ist-exchange-calendar-2026-v1"
 CALENDAR_CONFIG_SOURCE = "ipo_radar.model.cutoffs IST session schedule + configurable exchange holiday table"
+
+# Verified against official NSE /api/holiday-master?type=trading (Capital Market `CM` segment, 2026-12-14).
+NSE_2026_HOLIDAYS: frozenset[date] = frozenset({
+    date(2026, 1, 15),   # Municipal Corporation Election - Maharashtra
+    date(2026, 1, 26),   # Republic Day
+    date(2026, 3, 3),    # Holi
+    date(2026, 3, 26),   # Shri Ram Navami
+    date(2026, 3, 31),   # Shri Mahavir Jayanti
+    date(2026, 4, 3),    # Good Friday
+    date(2026, 4, 14),   # Dr. Baba Saheb Ambedkar Jayanti
+    date(2026, 5, 1),    # Maharashtra Day
+    date(2026, 5, 28),   # Bakri Id
+    date(2026, 6, 26),   # Muharram
+    date(2026, 9, 14),   # Ganesh Chaturthi
+    date(2026, 10, 2),   # Mahatma Gandhi Jayanti
+    date(2026, 10, 20),  # Dussehra
+    date(2026, 11, 10),  # Diwali-Balipratipada
+    date(2026, 11, 24),  # Prakash Gurpurb Sri Guru Nanak Dev
+    date(2026, 12, 25),  # Christmas
+})
+NSE_2026_SPECIAL_TRADING_DAYS: frozenset[date] = frozenset({
+    date(2026, 11, 8),   # Diwali Laxmi Pujan (Muhurat Trading special Sunday session)
+})
 
 WINDOW_STATES: tuple[str, ...] = (
     "pending",
@@ -40,10 +65,11 @@ SCHEDULE_STATUSES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class MarketCalendar:
-    """Versioned IST market calendar configuration with configurable exchange holidays."""
+    """Versioned IST market calendar configuration with configurable exchange holidays and special sessions."""
 
     timezone_name: str = "Asia/Kolkata"
     holidays: frozenset[date] = frozenset()
+    special_trading_days: frozenset[date] = frozenset()
     version: str = CALENDAR_CONFIG_VERSION
     source: str = CALENDAR_CONFIG_SOURCE
     late_tolerance_seconds: float = float(PR.TIMING_TOLERANCES["late_creation_tolerance_seconds"])
@@ -54,8 +80,15 @@ class MarketCalendar:
     def is_holiday(self, day: date) -> bool:
         return day in self.holidays
 
+    def is_special_trading_day(self, day: date) -> bool:
+        return day in self.special_trading_days and day not in self.holidays
+
     def is_trading_day(self, day: date) -> bool:
-        return not self.is_weekend(day) and not self.is_holiday(day)
+        if self.is_holiday(day):
+            return False
+        if self.is_special_trading_day(day):
+            return True
+        return not self.is_weekend(day)
 
     def metadata(self) -> dict[str, Any]:
         return {
@@ -63,6 +96,7 @@ class MarketCalendar:
             "calendar_version": self.version,
             "calendar_source": self.source,
             "holidays_configured": len(self.holidays),
+            "special_trading_days_configured": len(self.special_trading_days),
             "late_tolerance_seconds": self.late_tolerance_seconds,
         }
 
@@ -70,29 +104,46 @@ class MarketCalendar:
 def load_market_calendar(
     holidays: Collection[date] | None = None,
     *,
+    special_trading_days: Collection[date] | None = None,
     late_tolerance_seconds: float | None = None,
+    config_dir: Path | str | None = None,
 ) -> MarketCalendar:
-    """Load versioned IST MarketCalendar, reading optional holidays from user config if not injected."""
-    if holidays is None:
-        parsed: set[date] = set()
+    """Load versioned IST MarketCalendar, reading optional holidays/special sessions from user config."""
+    cfg_sch: dict[str, Any] = {}
+    if holidays is None or special_trading_days is None:
         try:
-            cfg = config.load_config()
-            raw_h = (cfg.get("scheduler") or {}).get("holidays") or []
-            for item in raw_h:
-                d = cutoffs.coerce_date(item)
-                if d is not None:
-                    parsed.add(d)
+            if config_dir is not None:
+                cfg_path = Path(config_dir) / "config.toml"
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+            else:
+                cfg = config.load_config()
+            cfg_sch = dict(cfg.get("scheduler") or {})
         except Exception:
-            parsed = set()
-        holiday_set = frozenset(parsed)
+            cfg_sch = {}
+    if holidays is None:
+        parsed_h: set[date] = set()
+        for item in cfg_sch.get("holidays") or ():
+            d = cutoffs.coerce_date(item)
+            if d is not None:
+                parsed_h.add(d)
+        holiday_set = frozenset(parsed_h)
     else:
         holiday_set = frozenset(holidays)
+    if special_trading_days is None:
+        parsed_s: set[date] = set()
+        for item in cfg_sch.get("special_trading_days") or ():
+            d = cutoffs.coerce_date(item)
+            if d is not None:
+                parsed_s.add(d)
+        special_set = frozenset(parsed_s)
+    else:
+        special_set = frozenset(special_trading_days)
     tol = (
         float(late_tolerance_seconds)
         if late_tolerance_seconds is not None
         else float(PR.TIMING_TOLERANCES["late_creation_tolerance_seconds"])
     )
-    return MarketCalendar(holidays=holiday_set, late_tolerance_seconds=tol)
+    return MarketCalendar(holidays=holiday_set, special_trading_days=special_set, late_tolerance_seconds=tol)
 
 
 @dataclass(frozen=True)
@@ -237,7 +288,9 @@ def resolve_ipo_schedule(
         eff_issue_state = cancelled_or_withdrawn
         session_state = cancelled_or_withdrawn
         bidding_days = None
-        c_pts = cutoffs.compute_issue_cutoffs(od, cd, ld, holidays=calendar.holidays)
+        c_pts = cutoffs.compute_issue_cutoffs(
+            od, cd, ld, holidays=calendar.holidays, special_trading_days=calendar.special_trading_days
+        )
         out_utc = cutoffs.listing_outcome_available_utc(ld)
         windows: dict[str, ScheduledStageWindow] = {}
         for st in cutoffs.CUTOFF_STAGES:
@@ -297,12 +350,24 @@ def resolve_ipo_schedule(
         reasons.append("partial_issue_schedule")
 
     prov_hint = str((ipo.provenance or {}).get("timestamp_provenance") or "") or None
-    c_pts = cutoffs.compute_issue_cutoffs(od, cd, ld, holidays=calendar.holidays, timestamp_provenance=prov_hint)
+    c_pts = cutoffs.compute_issue_cutoffs(
+        od,
+        cd,
+        ld,
+        holidays=calendar.holidays,
+        special_trading_days=calendar.special_trading_days,
+        timestamp_provenance=prov_hint,
+    )
     out_utc = cutoffs.listing_outcome_available_utc(ld)
     bidding_days = c_pts["close"].bidding_days or c_pts["day1"].bidding_days
 
     if schedule_status == "valid" and od is not None and cd is not None:
-        sessions = cutoffs.trading_days_between(od, cd, holidays=calendar.holidays)
+        sessions = cutoffs.trading_days_between(
+            od,
+            cd,
+            holidays=calendar.holidays,
+            special_trading_days=calendar.special_trading_days,
+        )
         if not sessions:
             schedule_status = "uncertain"
             reasons.append("no_trading_days_in_issue_window")
@@ -373,7 +438,12 @@ def resolve_ipo_schedule(
         eff_issue_state = "rescheduled" if rescheduled else "active"
     else:
         assert od is not None and cd is not None
-        s_day = cutoffs.bidding_day_index(od, today_ist, holidays=calendar.holidays)
+        s_day = cutoffs.bidding_day_index(
+            od,
+            today_ist,
+            holidays=calendar.holidays,
+            special_trading_days=calendar.special_trading_days,
+        )
         eff_issue_state = "rescheduled" if rescheduled else "active"
         if s_day == 1 and now_ist.time() < cutoffs.PRE_OPEN_TIME_IST:
             session_state = "pre_open"
@@ -405,7 +475,7 @@ def resolve_ipo_schedule(
 
 
 def evaluate_market_day_context(now_utc: datetime, calendar: MarketCalendar) -> dict[str, Any]:
-    """Summarize IST wall-clock trading day / weekend / holiday status for a UTC instant."""
+    """Summarize IST wall-clock trading day / weekend / holiday / special-session status for a UTC instant."""
     dt_utc = cutoffs.normalize_utc(now_utc)
     dt_ist = dt_utc.astimezone(cutoffs.IST)
     day_ist = dt_ist.date()
@@ -415,6 +485,7 @@ def evaluate_market_day_context(now_utc: datetime, calendar: MarketCalendar) -> 
         "date_ist": day_ist.isoformat(),
         "is_weekend": calendar.is_weekend(day_ist),
         "is_holiday": calendar.is_holiday(day_ist),
+        "is_special_trading_day": calendar.is_special_trading_day(day_ist),
         "is_trading_day": calendar.is_trading_day(day_ist),
         **calendar.metadata(),
     }

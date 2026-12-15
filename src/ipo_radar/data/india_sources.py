@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ipo_radar.data.label_audit import select_primary_exchange
 from ipo_radar.errors import SourceError
 
 KAGGLE_SLUGS = {
@@ -30,7 +31,8 @@ KAGGLE_SLUGS = {
 }
 CANON = ["src", "name", "nkey", "sym", "market", "listing", "open_dt", "close_dt", "issue_price", "issue_cr",
          "lot", "exchange", "fresh_pct", "sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail",
-         "sub_employee", "sub_shareholder", "sub_total", "px_open", "px_high", "px_low", "px_close", "gmp", "url"]
+         "sub_employee", "sub_shareholder", "sub_total", "px_open", "px_high", "px_low", "px_close",
+         "px_exchange", "url"]
 STOP_WORDS = {"ipo", "limited", "ltd", "the", "sme", "and", "co", "company", "india", "private", "pvt", "in", "of"}
 MAX_BAD_DATE_SHARE = 0.05   # more unparsed dates than this means the layout changed
 
@@ -44,8 +46,8 @@ def name_key(text: object) -> str:
     return " ".join(t for t in s.split() if t not in STOP_WORDS)
 
 
-def gmp_symbol(text: object) -> str:
-    """NSE symbol from the investorgain name form 'Name IPO (SYMBOL,BSECODE)'."""
+def _paren_symbol(text: object) -> str:
+    """NSE symbol from parenthesized suffix form 'Name IPO (SYMBOL,BSECODE)'."""
     m = re.search(r"\(([^)]*)\)", str(text))
     return m.group(1).split(",")[0].strip().upper() if m else ""
 
@@ -118,6 +120,7 @@ def _need(df: pd.DataFrame, need: list[str], label: str) -> None:
 def _canon(n: int, src: str, url: str) -> pd.DataFrame:
     out = pd.DataFrame(index=range(n), columns=CANON, dtype="object")
     out["src"] = src
+    out["px_exchange"] = ""
     out["url"] = url
     return out
 
@@ -175,6 +178,7 @@ def load_rohan(root: Path) -> list[pd.DataFrame]:
     out["sub_total"] = num(base["Total (x)"])
     out["px_open"] = price(base["Open Price on Listing (Rs.)"])
     out["px_close"] = price(base["Close Price on Listing (Rs.)"])
+    out["px_exchange"] = out["exchange"].map(lambda e: select_primary_exchange(e)[0])
     rohan = out
 
     fin = read_csv(d / "finalipodata.csv", ["Name", "List Date", "Offer Price", "Lot size"], "rohan finalipodata")
@@ -309,20 +313,18 @@ def load_balabaskar(root: Path) -> pd.DataFrame:
 
 
 def load_nikhil(root: Path) -> pd.DataFrame:
-    """Investorgain-style GMP tracker for mainboard IPOs 2020-2023. Only the GMP and the total
-    subscription are used; the GMP is validated against HF before it is used (see india.py)."""
+    """Mainboard IPO tracker 2020-2023. Uses total subscription, size, date and issue price; legacy GMP ignored."""
     df = read_csv(root / KAGGLE_SLUGS["nikhil"] / "Mainline IPO GMP Performance.csv",
-                  ["IPO", "Listing Date", "IPO_Size", "Subscription", "GMP", "IPO Price"], "nikhil")
+                  ["IPO", "Listing Date", "IPO_Size", "Subscription", "IPO Price"], "nikhil")
     out = _canon(len(df), "nikhil", _kaggle_url("nikhil"))
     out["name"] = df["IPO"].map(lambda s: re.sub(r"\s*\(.*?\)\s*", " ", str(s)).strip())
     out["nkey"] = out["name"].map(name_key)
-    out["sym"] = df["IPO"].map(gmp_symbol)
+    out["sym"] = df["IPO"].map(_paren_symbol)
     out["market"] = "IN_MAIN"
     out["listing"] = parse_dates(df["Listing Date"], "%d-%m-%Y", "nikhil listing")
     out["issue_cr"] = num(df["IPO_Size"])
     out["issue_price"] = price(df["IPO Price"])
     out["sub_total"] = num(df["Subscription"])
-    out["gmp"] = num(df["GMP"])
     return out
 
 

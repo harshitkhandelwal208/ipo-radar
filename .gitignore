@@ -13,3 +13,18 @@ models/bundle-full.joblib
 models/local-archive/
 models/superseded-sub-zero/
 models/*.parquet
+
+# GUI dependencies, build output and the local live snapshot
+gui/node_modules/
+gui/dist/
+gui/.cache/
+
+# Local Playwright QA scratch (screenshots go to /tmp)
+gui/qa.mjs
+gui/shoot.mjs
+gui/measure.mjs
+gui/mobileqa.mjs
+gui/mobileqa2.mjs
+
+# CatBoost runtime training logs
+catboost_info/

@@ -9,19 +9,18 @@ from __future__ import annotations
 import dataclasses
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Callable
 
 import pandas as pd
 
 from ipo_radar.cli import fmt
 from ipo_radar.cli.model_rules import NO_MODEL_CAVEAT, NO_MODEL_REASON, own_range
-from ipo_radar.schema import LiveIPO, Prediction
+from ipo_radar.redact import redact_diagnostic
+from ipo_radar.schema import CONTRACT_VERSION, LiveIPO, Prediction
 
-STALE_AFTER = timedelta(minutes=60)   # a GMP reading older than this is flagged as possibly out of date
 HUGE_ISSUE_CR = 5000.0                # crore; issues this large need very deep demand
 OFS_HIGH_PCT = 70.0                   # offer-for-sale share above which most money goes to existing holders
-MIN_BUCKET_N = 5                      # fewer past IPOs than this in a GMP bucket is too few to describe
 POST_CLOSE = ("closed", "allotment", "listing_today", "listed")
 NO_SKILL_TEXT = "no demonstrated skill"  # the model's own caveat wording; see model/predict.py
 
@@ -31,11 +30,6 @@ SUB_ROWS: tuple[tuple[str, str], ...] = (
     ("sub_total", "Total"),
 )
 DAY_SUB_KEYS = frozenset({"sub_qib", "sub_nii", "sub_retail", "sub_total"})  # the only keys with day-wise data
-GMP_BUCKETS: tuple[tuple[float, float, str], ...] = (
-    (-math.inf, 0.0, "below 0%"), (0.0, 10.0, "0 to 10%"), (10.0, 20.0, "10 to 20%"),
-    (20.0, 35.0, "20 to 35%"), (35.0, 50.0, "35 to 50%"), (50.0, 75.0, "50 to 75%"),
-    (75.0, 100.0, "75 to 100%"), (100.0, math.inf, "over 100%"),
-)
 SEGMENT_NAMES = {
     "IN_MAIN": "India main board", "IN_SME": "India SME", "US": "US", "HK": "Hong Kong",
     "OTHER": "other market", "": "segment unknown",
@@ -51,6 +45,10 @@ class SourceStatus:
     name: str
     state: str          # ok | down | unknown
     detail: str = ""
+    latency_ms: float | None = None
+    row_count: int | None = None
+    parser_failures: int = 0
+    last_success: str | None = None
 
 
 @dataclass
@@ -85,35 +83,8 @@ class SubRow:
     pctile_n: int
     source: str
     fetched_at: datetime | None
-
-
-@dataclass
-class GmpReading:
-    source: str
-    value: float | None
-    fetched_at: datetime | None
-
-
-@dataclass
-class GmpHistory:
-    bucket: str
-    n: int
-    median_gain: float
-    p10: float
-    p90: float
-    share_positive: float      # percent of those IPOs that opened above the issue price
-
-
-@dataclass
-class Gmp:
-    readings: list[GmpReading]
-    median: float | None
-    pct_of_top: float | None
-    conflicts: list[str]
-    history: GmpHistory | None
-    history_note: str | None
-    miss_median: float | None  # GMP% vs actual open gain, median absolute gap across past IPOs
-    miss_n: int
+    unit: str = "x"
+    source_timestamp: datetime | None = None
 
 
 @dataclass
@@ -129,11 +100,13 @@ class ModelView:
     no_skill: bool             # True: the headline has no demonstrated skill over the median, so it gets a '~'
     p_positive: float          # probability in 0..1
     close_p50: float | None
-    baseline_gmp_pct: float | None
     reliable: bool
     drivers: list[tuple[str, float]]
     caveats: list[str]
     version: str
+    requested_as_of: str | None = None
+    is_reused_estimate: bool = False
+    source_stage: str | None = None
 
 
 @dataclass
@@ -155,12 +128,15 @@ class Analysis:
     timeline: Timeline
     issue: Issue
     subs: list[SubRow]
-    gmp: Gmp
     model: ModelView | None
     flags: list[Flag]
     warnings: list[str]
     sources: list[str]
     summary: str
+    contract_version: int = CONTRACT_VERSION
+    schema_version: int = CONTRACT_VERSION
+    historical_peers: dict = dataclasses.field(default_factory=dict)
+    provenance: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def sub(self, key: str) -> SubRow | None:
         return next((s for s in self.subs if s.key == key), None)
@@ -178,8 +154,8 @@ def _clean(value: object) -> float | None:
 
 
 def newest_reading(ipos: list[LiveIPO]) -> datetime | None:
-    """The newest fetch time among all subscription and GMP readings: how fresh the data is."""
-    stamps = [s.fetched_at for i in ipos for s in [*i.sub.values(), *i.gmp.values()] if s.fetched_at is not None]
+    """The newest fetch time among all subscription readings: how fresh the data is."""
+    stamps = [s.fetched_at for i in ipos for s in i.sub.values() if s.fetched_at is not None]
     return max(stamps, default=None)
 
 
@@ -234,41 +210,10 @@ def _subs(ipo: LiveIPO, seg: pd.DataFrame | None) -> list[SubRow]:
         series = seg[key] if seg is not None and key in seg.columns else None
         pctile, n = _rank(now, series)
         rows.append(SubRow(key, label, now, days, pctile, n,
-                           (s.source or "") if s is not None else "", s.fetched_at if s is not None else None))
+                           (s.source or "") if s is not None else "", s.fetched_at if s is not None else None,
+                           unit=(s.unit or "x") if s is not None else "x",
+                           source_timestamp=s.source_timestamp if s is not None else None))
     return rows
-
-
-def _gmp_history(pct: float | None, seg: pd.DataFrame | None) -> tuple[GmpHistory | None, str | None, float | None, int]:
-    """Bucket history by GMP% and describe what those IPOs actually opened at. Too few -> a note, no numbers."""
-    needed = {"gmp_pct_last", "list_open_gain_pct"}
-    if seg is None or not needed <= set(seg.columns):
-        return None, "no past IPO history with GMP and listing gains", None, 0
-    pairs = seg[["gmp_pct_last", "list_open_gain_pct"]].apply(pd.to_numeric, errors="coerce").dropna()
-    if pairs.empty:
-        return None, "no past IPOs with both a GMP and a listing gain", None, 0
-    miss = float((pairs["gmp_pct_last"] - pairs["list_open_gain_pct"]).abs().median())
-    miss_n = int(len(pairs))
-    if pct is None:
-        return None, "no GMP reading, so there is no bucket to compare", miss, miss_n
-    lo, hi, label = next(b for b in GMP_BUCKETS if b[0] <= pct < b[1])
-    gains = pairs.loc[(pairs["gmp_pct_last"] >= lo) & (pairs["gmp_pct_last"] < hi), "list_open_gain_pct"]
-    if len(gains) < MIN_BUCKET_N:
-        return None, (f"only {len(gains)} past IPO(s) had GMP {label}; too few to describe"), miss, miss_n
-    hist = GmpHistory(label, int(len(gains)), float(gains.median()), float(gains.quantile(0.1)),
-                      float(gains.quantile(0.9)), float((gains > 0).mean() * 100))
-    return hist, None, miss, miss_n
-
-
-def _gmp(ipo: LiveIPO, seg: pd.DataFrame | None) -> Gmp:
-    readings = [GmpReading(s.source or key, _clean(s.value), s.fetched_at)
-                for key, s in ipo.gmp.items() if key not in ("gmp", "gmp_pct")]
-    median = _clean(ipo.gmp["gmp"].value) if "gmp" in ipo.gmp else None
-    pct = _clean(ipo.gmp["gmp_pct"].value) if "gmp_pct" in ipo.gmp else None
-    if pct is None and median is not None and ipo.price_high:
-        pct = round(median / ipo.price_high * 100, 2)
-    conflicts = [w for w in ipo.warnings if "GMP sources disagree" in w]
-    hist, note, miss, miss_n = _gmp_history(pct, seg)
-    return Gmp(readings, median, pct, conflicts, hist, note, miss, miss_n)
 
 
 def _model(pred: Prediction, reason: str | None) -> ModelView:
@@ -289,13 +234,16 @@ def _model(pred: Prediction, reason: str | None) -> ModelView:
         used=used, headline=pred.open_gain_pct_p50 if used else median, median=median,
         reason=reason, no_skill=no_skill,
         p_positive=pred.p_positive_open, close_p50=_clean(pred.close_gain_pct_p50),
-        baseline_gmp_pct=_clean(pred.baseline_gmp_pct), reliable=pred.reliable,
+        reliable=pred.reliable,
         drivers=list(pred.drivers), caveats=list(pred.caveats), version=pred.model_version,
+        requested_as_of=getattr(pred, "requested_as_of", None),
+        is_reused_estimate=bool(getattr(pred, "is_reused_estimate", False)),
+        source_stage=getattr(pred, "source_stage", None),
     )
 
 
-def _flags(ipo: LiveIPO, issue: Issue, subs: list[SubRow], gmp: Gmp, model: ModelView | None,
-           today: date, now: datetime) -> list[Flag]:
+def _flags(ipo: LiveIPO, issue: Issue, subs: list[SubRow], model: ModelView | None,
+           today: date) -> list[Flag]:
     out: list[Flag] = []
     by = {s.key: s.now for s in subs}
     qib, nii, retail = by.get("sub_qib"), by.get("sub_nii"), by.get("sub_retail")
@@ -316,14 +264,6 @@ def _flags(ipo: LiveIPO, issue: Issue, subs: list[SubRow], gmp: Gmp, model: Mode
     if None not in (retail, qib, nii) and retail >= 1 and qib < 1 and nii < 1:
         out.append(Flag("warn", f"retail-only demand: retail {retail:.1f}x, but QIB {qib:.2f}x "
                                 f"and NII {nii:.2f}x", "retail-only demand"))
-    for r in gmp.readings:
-        age = fmt.age_seconds(r.fetched_at, now)
-        if r.value is not None and age is not None and age > STALE_AFTER.total_seconds():
-            out.append(Flag("warn", f"GMP from {r.source} is {fmt.age_text(r.fetched_at, now)}: "
-                                    "it may be out of date", "stale GMP"))
-    # Subscription differences are not flagged here: the merge's own single-line warning is shown once, under
-    # Data notes in `ipo show`, as written.
-    out += [Flag("warn", w, "GMP sources disagree") for w in gmp.conflicts]
     if model is not None and not model.used:
         out.append(Flag("warn", f"model not used for the headline: {model.reason}; the headline is the "
                                 "segment's training median", "model not used"))
@@ -335,7 +275,7 @@ def _flags(ipo: LiveIPO, issue: Issue, subs: list[SubRow], gmp: Gmp, model: Mode
     return out
 
 
-def _summary(model: ModelView | None, gmp: Gmp, subs: list[SubRow], flags: list[Flag]) -> str:
+def _summary(model: ModelView | None, subs: list[SubRow], flags: list[Flag]) -> str:
     parts: list[str] = []
     if model is not None and not model.used:
         if model.median is not None:
@@ -351,14 +291,6 @@ def _summary(model: ModelView | None, gmp: Gmp, subs: list[SubRow], flags: list[
                      "chance of opening above the issue price.")
     else:
         parts.append("Estimate: no model view is available yet.")
-    if gmp.median is not None:
-        text = f"The grey-market premium is {fmt.rupees(gmp.median, sign=True)}"
-        if gmp.pct_of_top is not None:
-            text += (f" ({gmp.pct_of_top:+.0f}% of the top price), which on its own would suggest about "
-                     f"{gmp.pct_of_top:+.0f}%")
-        parts.append(text + ". Grey-market figures are unofficial.")
-    else:
-        parts.append("No grey-market reading is available.")
     total = next((s.now for s in subs if s.key == "sub_total"), None)
     qib = next((s.now for s in subs if s.key == "sub_qib"), None)
     if total is not None:
@@ -367,7 +299,7 @@ def _summary(model: ModelView | None, gmp: Gmp, subs: list[SubRow], flags: list[
     concerns = [f.label or f.text for f in flags if f.level == "warn"]
     if concerns:
         parts.append("Main concerns: " + "; ".join(concerns[:2]) + ".")
-    parts.append("These figures come from past IPOs and unofficial sources, and can be wrong.")
+    parts.append("These figures come from past IPOs and live exchange feeds, and can be wrong.")
     return " ".join(parts)
 
 
@@ -376,20 +308,23 @@ def build_analysis(ipo: LiveIPO, pred: Prediction | None, *, now: datetime,
     """`now` must be timezone-aware in IST; the day-count logic uses its date. `unused` gives the reason, per stage,
     that the model is worse than the historical median (see cli.model_rules)."""
     today = now.date()
-    seg = _segment(history, ipo.market)
+    from ipo_radar.cli.workflows import historical_peers
+    peers = historical_peers(ipo, history, now)
+    seg = None  # Legacy all-stage ranks are unsupported; use the matched-session workflow.
     issue = _issue(ipo)
     subs = _subs(ipo, seg)
-    gmp = _gmp(ipo, seg)
     model = None
     if pred is not None:
         model = _model(pred, (unused or {}).get(pred.as_of))
-    flags = _flags(ipo, issue, subs, gmp, model, today, now)
+    flags = _flags(ipo, issue, subs, model, today)
     return Analysis(
         ipo_id=ipo.ipo_id, company=ipo.company, symbol=ipo.symbol, market=ipo.market,
         segment=SEGMENT_NAMES.get(ipo.market, ipo.market), status=ipo.status, as_of=now,
-        timeline=_timeline(ipo, today), issue=issue, subs=subs, gmp=gmp, model=model, flags=flags,
-        warnings=list(ipo.warnings), sources=list(ipo.sources),
-        summary=_summary(model, gmp, subs, flags),
+        timeline=_timeline(ipo, today), issue=issue, subs=subs, model=model, flags=flags,
+        warnings=[redact_diagnostic(w) for w in ipo.warnings], sources=list(ipo.sources),
+        summary=_summary(model, subs, flags),
+        historical_peers=peers,
+        provenance=dict(ipo.provenance),
     )
 
 

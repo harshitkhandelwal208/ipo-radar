@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ipo_radar import config
+from ipo_radar.data import label_audit as LA
 from ipo_radar.model import features as F
 from ipo_radar.model import metrics
 from ipo_radar.model.design import LOCKED_YEARS, PROTOCOL, SELECTION_YEARS, segment_of
@@ -85,14 +86,12 @@ def _headline_table(blocks: dict[str, dict], skill: dict) -> str:
         prob_ok = [g for g, v in s.items() if v["brier_beats_base"]]
         rows.append([
             stage, b["n"], _f(b.get("mae")), _f(b.get("mae_median")), _ci(b.get("diff_median")),
-            _f(b.get("mae_zero")), b.get("n_gmp", 0), _f(b.get("mae_gmp_rows")) if b.get("n_gmp") else "n/a",
-            _f(b.get("mae_gmp")) if b.get("n_gmp") else "n/a",
-            _ci(b.get("diff_gmp")) if b.get("n_gmp") else "n/a",
+            _f(b.get("mae_zero")),
             _f(b.get("coverage"), 0), _f(b.get("auc"), 3), _f(b.get("brier"), 3), _f(b.get("brier_base"), 3),
             ", ".join(p50_ok) or "none" if s else "n/a", ", ".join(prob_ok) or "none" if s else "n/a",
         ])
-    return _table(["stage", "n", "MAE p50", "MAE median", "p50 - median (95% CI)", "MAE zero", "n with GMP",
-                   "MAE model (GMP rows)", "MAE GMP", "model - GMP (CI)", "coverage p10-p90 %", "AUC", "Brier",
+    return _table(["stage", "n", "MAE p50", "MAE median", "p50 - median (95% CI)", "MAE zero",
+                   "coverage p10-p90 %", "AUC", "Brier",
                    "Brier base rate", "2022-24 skill: p50 beats median (segments)",
                    "2022-24 skill: prob beats base (segments)"], rows)
 
@@ -177,11 +176,8 @@ def _experiments_section(path: Path) -> list[str]:
                     rows.append([seg, name, s.get("n", 0), _f(s.get("mae")), _f(s.get("coverage"), 0),
                                  _f(s.get("pinball_mean"), 3)])
             lines += [_table(["segment", "routing option", "n", "MAE p50", "coverage %", "mean pinball"], rows), ""]
-        elif step["item"].startswith("3."):
-            rows = [[name, o["pre_listing_gmp_rows"].get("n", 0), _f(o["pre_listing_gmp_rows"].get("mae")),
-                     _f(o["pre_listing_gmp_rows"].get("coverage"), 0),
-                     _f(o["pre_listing_gmp_rows"].get("pinball_mean"), 3)] for name, o in opts.items()]
-            lines += [_table(["option", "GMP rows", "MAE p50", "coverage %", "mean pinball"], rows), ""]
+        elif any("pre_listing_gmp_rows" in o for o in opts.values()):
+            continue
         else:
             rows = []
             for name, o in opts.items():
@@ -190,19 +186,6 @@ def _experiments_section(path: Path) -> list[str]:
                              _f(s.get("pinball_mean"), 3), _f(s.get("brier"), 3), _f(s.get("auc"), 3)])
             lines += [_table(["option", "n", "MAE p50", "coverage %", "mean pinball", "Brier", "AUC"], rows), ""]
     return lines
-
-
-def _gmp_counts(base: pd.DataFrame) -> str:
-    g = base[base[F.TARGET_OPEN].notna() & base["gmp_pct_last"].notna()].copy()
-    g["segment"] = [segment_of(m) for m in g["market"].astype(str)]
-    g["year"] = g["listing_date"].dt.year.astype(int)
-    rows = []
-    for seg in ("IN_MAIN", "IN_SME", "GLOBAL"):
-        sub = g[g["segment"] == seg]
-        by_year = sub["year"].value_counts().sort_index()
-        rows.append([seg, len(sub), len(sub[sub["year"] < 2025]),
-                     ", ".join(f"{y}: {n}" for y, n in by_year.items()) or "none"])
-    return _table(["segment", "GMP-bearing rows (all years)", "before 2025", "rows per listing year"], rows)
 
 
 def _gain_table(bundle: Bundle) -> str:
@@ -271,9 +254,9 @@ def _rows_table(base: pd.DataFrame) -> str:
             continue
         yrs = sub["listing_date"].dt.year
         rows.append([m, len(sub), int(sub[F.TARGET_OPEN].notna().sum()), int(sub[F.TARGET_CLOSE].notna().sum()),
-                     int(sub["gmp_pct_last"].notna().sum()), int(sub["sub_qib"].notna().sum()),
+                     int(sub["sub_qib"].notna().sum()),
                      int(sub["open_date"].notna().sum()), f"{int(yrs.min())}-{int(yrs.max())}"])
-    return _table(["market", "IPOs", "open-gain target", "close-gain target", "GMP reading", "QIB subscription",
+    return _table(["market", "IPOs", "open-gain target", "close-gain target", "QIB subscription",
                    "open date known", "listing years"], rows)
 
 
@@ -282,9 +265,6 @@ def _verdict_line(stage: str, b: dict) -> str:
         return "no test rows"
     text = (f"model MAE {b['mae']:.1f} pp vs training median {b['mae_median']:.1f} pp "
             f"({_ci(b.get('diff_median'))}, n={b['n']}): {metrics.verdict(b.get('diff_median'), b['n'])}")
-    if b.get("n_gmp"):
-        text += (f"; GMP rows n={b['n_gmp']}: model {b['mae_gmp_rows']:.1f} pp vs GMP {b['mae_gmp']:.1f} pp "
-                 f"({_ci(b.get('diff_gmp'))})")
     return text + "."
 
 
@@ -300,11 +280,11 @@ def _data_change_section(h_locked: dict, previous: Path) -> list[str]:
     """Old (before the blanking) and new locked headline numbers, generated from the saved snapshot."""
     lines = ["## Data change: placeholder zeros blanked", ""]
     counts = _placeholder_counts()
-    blanked = ", ".join(f"{k.replace('_gain_pct', '').replace('list_', '').replace('gmp_pct_last', 'GMP %')} {v}"
+    blanked = ", ".join(f"{k.replace('_gain_pct', '').replace('list_', '')} {v}"
                         for k, v in counts.items() if v) or "not recorded"
     lines += [
-        "After the locked blocks 2025-2026 were first evaluated, the build started blanking exact-zero listing gains and "
-        "GMP readings as placeholders, because sources write 0 where no value exists. Cells blanked: "
+        "After the locked blocks 2025-2026 were first evaluated, the build started blanking exact-zero listing gains "
+        "as placeholders, because sources write 0 where no value exists. Cells blanked: "
         f"{blanked}. The locked blocks were evaluated again on the changed table, so they are no longer blind to it. "
         "The earlier report is kept at models/superseded-zero-fix/MODEL_REPORT.before-zero-fix.md.", ""]
     if not previous.exists():
@@ -372,10 +352,6 @@ def _what_it_tells(locked: dict, skill: dict, shown: dict, selection: dict) -> l
     auc = {s: locked[s]["auc"] for s in stages if locked[s].get("auc") is not None}
     cov = [locked[s]["coverage"] for s in stages if locked[s].get("coverage") is not None]
     cov_shown = [shown[s]["coverage"] for s in F.STAGES if shown.get(s, {}).get("coverage") is not None]
-    pre = shown.get("pre_listing", {})
-    gmp_line = (f"On 2023-2024 the pre-listing p50 was {pre['mae_gmp_rows']:.1f} pp off on the "
-                f"{pre['n_gmp']} GMP-bearing IPOs, against {pre['mae_gmp']:.1f} pp for the GMP reading itself"
-                if pre.get("n_gmp") else "There were no GMP-bearing IPOs in 2023-2024")
     return [
         f"- **Against the historical median, the model did not beat it on the locked blocks.** Per stage and segment, "
         f"the 2022-2024 flags (95% CI of the p50 minus median difference entirely below zero) passed at: {flagged_text}. "
@@ -389,8 +365,6 @@ def _what_it_tells(locked: dict, skill: dict, shown: dict, selection: dict) -> l
         f"base rate at {in_order(prob_beats)} on the locked blocks; the 2022-2024 flags said it did at "
         f"{in_order(flagged_prob)}. AUC on the locked blocks runs from {min(auc.values()):.2f} to "
         f"{max(auc.values()):.2f}. Stages without a passing flag are caveated and reported as not reliable.",
-        f"- **GMP cannot be checked on the locked blocks.** GMP readings stop in 2024 and there are none in 2025-2026. "
-        f"{gmp_line}, so GMP remains the stronger signal where it exists.",
         "- **GLOBAL has no open-gain outcome on the locked blocks.** US IPOs from 2024 carry only close-gain targets and "
         "OTHER carries none, so the open-gain numbers for US, HK and OTHER come from 2022-2023 only. The close-gain "
         "table above includes the 2024-2026 US IPOs.",
@@ -403,7 +377,11 @@ def _what_it_tells(locked: dict, skill: dict, shown: dict, selection: dict) -> l
 def evaluate(df: pd.DataFrame | None = None, out_path: Path | None = None) -> EvalResult:
     """Write the report from the saved release: the bundle, its selection and latest-block records, and the
     comparison file. Run `python -m ipo_radar.model.release` first."""
-    base = pd.read_parquet(config.IPOS_PARQUET) if df is None else df
+    base = (
+        LA.load_training_parquet(config.IPOS_PARQUET)
+        if df is None
+        else LA.validate_training_frame(df, source_label="evaluate() input")
+    )
     base = base[base["listing_date"].notna()].reset_index(drop=True)
     sel_path, lat_path = config.MODELS / "selection_records.parquet", config.MODELS / "latest_records.parquet"
     if not (sel_path.exists() and lat_path.exists()):
@@ -458,14 +436,12 @@ def evaluate(df: pd.DataFrame | None = None, out_path: Path | None = None) -> Ev
         "## Locked blocks by market", "", _markets_table(latest, rng), "",
         "## Calibration of P(opens above issue price), locked blocks", "", _calibration_table(latest), "",
         "## Every block (2022-2026)", "", _block_table(pd.concat([selection, latest], ignore_index=True)), "",
-        "## GMP-bearing training rows", "", _gmp_counts(base), "",
         "## Feature-group importance (final bundle, in-sample gain)", "", _gain_table(bundle), "",
         "## Rows per market", "", _rows_table(base), "",
         "## Data warnings", "",
         "- Survivorship: the table holds only IPOs that listed; every estimate is optimistic for the average issue.",
         "- Sources joined by date: India and US tables come from different sites; date or price mismatches show up as "
         "noise.",
-        "- GMP is unofficial grey-market data, taken shortly before listing, and exists only for India from 2020.",
         "- Exact-zero subscription multiples and listing gains are treated as missing placeholders (see the build notes).",
         "- The live feed carries no valuation or financial ratios, so those inputs are missing at serving time.",
         "- 2026 is a partial year.",

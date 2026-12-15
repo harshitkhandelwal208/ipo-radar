@@ -51,7 +51,7 @@ def _ipo(**kw) -> LiveIPO:
 def _pred(ipo: LiveIPO) -> Prediction:
     return Prediction(ipo_id=ipo.ipo_id, as_of="pre_open", open_gain_pct_p10=0.0, open_gain_pct_p50=5.0,
                       open_gain_pct_p90=10.0, p_positive_open=0.6, close_gain_pct_p50=None, drivers=[],
-                      baseline_gmp_pct=None, model_version="t", reliable=True, caveats=[])
+                      model_version="t", reliable=True, caveats=[])
 
 
 def _fetch(live: list[LiveIPO]):
@@ -89,7 +89,7 @@ def test_real_run_delivers_marks_and_saves_snapshot_then_second_run_is_quiet(sta
     assert [a.key for a in rec.sent] == ["ipo1:opens-today:2026-10-15"]
     assert [r.status for r in first.results] == ["sent"]
     assert state.already_sent("ipo1:opens-today:2026-10-15") is True
-    assert state.last_snapshot("ipo1") == {"status": "open", "gmp": None, "sub": {"sub_total": 3.0}}
+    assert state.last_snapshot("ipo1") == {"status": "open", "sub": {"sub_total": 3.0}}
 
     second = run_once(_fetch([_ipo()]), _pred, notifiers=[rec], state=state, cfg={}, now=NOW)
     assert second.alerts == []
@@ -99,7 +99,7 @@ def test_real_run_delivers_marks_and_saves_snapshot_then_second_run_is_quiet(sta
 def test_undelivered_alert_is_retried_and_keeps_the_old_snapshot(state):
     down = AlwaysDown()
     ipo = _ipo(open_date=None, sub={"sub_total": Sourced(12.0, "nse", NOW)})
-    state.save_snapshot("ipo1", {"status": "open", "gmp": None, "sub": {"sub_total": 3.0}})
+    state.save_snapshot("ipo1", {"status": "open", "sub": {"sub_total": 3.0}})
 
     first = run_once(_fetch([ipo]), _pred, notifiers=[down], state=state, cfg={}, now=NOW)
     assert [a.key for a in first.alerts] == ["ipo1:milestone:sub_total:10x"]

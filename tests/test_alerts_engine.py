@@ -47,7 +47,7 @@ def make_ipo(**kw: Any) -> LiveIPO:
 def make_pred(**kw: Any) -> Prediction:
     base: dict[str, Any] = dict(ipo_id="ipo1", as_of="pre_open", open_gain_pct_p10=-5.0, open_gain_pct_p50=12.0,
                                 open_gain_pct_p90=30.0, p_positive_open=0.7, close_gain_pct_p50=None,
-                                drivers=[], baseline_gmp_pct=None, model_version="t", reliable=True, caveats=[])
+                                drivers=[], model_version="t", reliable=True, caveats=[])
     base.update(kw)
     return Prediction(**base)
 
@@ -77,7 +77,6 @@ def test_each_rule_fires_once_across_repeated_evaluations():
         listing_date=TODAY, price_low=100.0, price_high=100.0, status="listing_today",
         sub={"sub_total": sourced(12.0), "sub_qib": sourced(30.0), "sub_nii": sourced(6.0),
              "sub_retail": sourced(2.0)},
-        gmp={"gmp": sourced(25.0)},
         listing={"open": 130.0},
         warnings=["nse: unavailable"],
     )
@@ -126,13 +125,13 @@ def test_fixed_price_issue_shows_one_price_not_a_band():
     assert a.body.splitlines()[0] == "price ₹40 · lot 150 · size ₹250 cr"
 
 
-def test_closes_today_lists_known_subscriptions_and_gmp_only():
-    ipo = make_ipo(close_date=TODAY, sub={"sub_qib": sourced(3.2), "sub_retail": sourced(None)},
-                   gmp={"gmp": sourced(-15.0)})
+def test_closes_today_lists_known_subscriptions_only():
+    ipo = make_ipo(close_date=TODAY, sub={"sub_qib": sourced(3.2), "sub_retail": sourced(None)})
     (a,) = run([ipo], MemState())
     assert a.key == "ipo1:closes-today:2026-10-15"
     assert a.priority == 4
-    assert a.body.splitlines()[0] == "QIB 3.2x · GMP -₹15"
+    assert a.body.splitlines()[0] == "QIB 3.2x"
+    assert "gmp" not in a.body.lower()
 
 
 def test_allotment_day_fires_with_reminder():
@@ -187,7 +186,7 @@ def _total(value: float | None) -> LiveIPO:
 
 
 def test_milestone_fires_on_upward_crossing_only_for_highest_threshold():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 0.9}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 0.9}}})
     (a,) = run([_total(12.0)], state)
     assert a.key == "ipo1:milestone:sub_total:10x"
     assert a.title == "Acme Ltd: total crosses 10x"
@@ -195,115 +194,74 @@ def test_milestone_fires_on_upward_crossing_only_for_highest_threshold():
 
 
 def test_milestone_does_not_fire_when_already_above_threshold():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 5.2}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 5.2}}})
     assert run([_total(5.5)], state) == []
 
 
 def test_milestone_does_not_fire_on_downward_move():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 12.0}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 12.0}}})
     assert run([_total(4.0)], state) == []
 
 
 def test_milestone_fires_exactly_on_threshold_value():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 4.9}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 4.9}}})
     (a,) = run([_total(5.0)], state)
     assert a.key == "ipo1:milestone:sub_total:5x"
 
 
 def test_milestone_needs_a_previous_value():
     assert run([_total(12.0)], MemState()) == []
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {}}})
     assert run([_total(12.0)], state) == []
 
 
 def test_milestone_ignores_none_current_value():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 0.5}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 0.5}}})
     assert run([_total(None)], state) == []
 
 
 def test_milestone_for_each_category_is_independent():
     ipo = make_ipo(sub={"sub_qib": sourced(6.0), "sub_nii": sourced(1.4), "sub_retail": sourced(0.5)})
-    state = MemState({"ipo1": {"status": "open", "gmp": None,
+    state = MemState({"ipo1": {"status": "open",
                                "sub": {"sub_qib": 2.0, "sub_nii": 0.2, "sub_retail": 0.9}}})
     assert keys(run([ipo], state)) == ["ipo1:milestone:sub_qib:5x", "ipo1:milestone:sub_nii:1x"]
 
 
 def test_milestone_thresholds_come_from_config():
-    state = MemState({"ipo1": {"status": "open", "gmp": None, "sub": {"sub_total": 0.5}}})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_total": 0.5}}})
     (a,) = run([_total(3.0)], state, cfg={"thresholds": {"milestones": [2, 3]}})
     assert a.key == "ipo1:milestone:sub_total:3x"
 
 
-# ---- GMP --------------------------------------------------------------------------------------------
+# ---- legacy GMP snapshots ignored -------------------------------------------------------------------
 
-def _gmp(value: float | None) -> LiveIPO:
-    return make_ipo(gmp={"gmp": sourced(value, "ipomonitor")})
-
-
-def _prev_gmp(value: float | None) -> MemState:
-    return MemState({"ipo1": {"status": "open", "gmp": value, "sub": {}}})
-
-
-@pytest.mark.parametrize(
-    ("prev", "cur", "fires"),
-    [
-        (100.0, 115.0, False),   # move 15 < max(10, 20% of 100 = 20)
-        (100.0, 120.0, True),    # move 20 == threshold, fires
-        (30.0, 39.0, False),     # move 9 < max(10, 6)
-        (30.0, 40.0, True),      # move 10 == max(10, 6)
-        (-30.0, -41.0, True),    # threshold uses the magnitude of the previous value
-        (-30.0, -39.0, False),
-    ],
-)
-def test_gmp_move_threshold(prev, cur, fires):
-    alerts = run([_gmp(cur)], _prev_gmp(prev))
-    assert bool(alerts) is fires
-    if fires:
-        (a,) = alerts
-        assert a.key == f"ipo1:gmp-move:{prev:.0f}>{cur:.0f}"
-        assert a.priority == 3
-
-
-def test_gmp_sign_flip_fires_even_when_the_move_is_small():
-    (a,) = run([_gmp(-2.0)], _prev_gmp(5.0))
-    assert a.title == "Acme Ltd GMP turned negative"
-    assert a.priority == 4
-    (b,) = run([_gmp(3.0)], _prev_gmp(-4.0))
-    assert b.title == "Acme Ltd GMP turned positive"
-
-
-def test_gmp_no_alert_when_previous_or_current_is_none_or_missing():
-    assert run([_gmp(None)], _prev_gmp(100.0)) == []
-    assert run([_gmp(500.0)], _prev_gmp(None)) == []
-    assert run([make_ipo()], _prev_gmp(100.0)) == []
-
-
-def test_gmp_thresholds_come_from_config():
-    # 6 INR move: below the default 10 INR floor, above the configured 5 INR floor
-    assert run([_gmp(16.0)], _prev_gmp(10.0)) == []
-    (a,) = run([_gmp(16.0)], _prev_gmp(10.0), cfg={"thresholds": {"gmp_move_min_inr": 5}})
-    assert a.key == "ipo1:gmp-move:10>16"
+def test_legacy_gmp_in_state_snapshot_is_ignored_and_never_emits_gmp_alert():
+    state = MemState({"ipo1": {"status": "open", "gmp": 10.0, "sub": {"sub_total": 0.5}}})
+    alerts = run([_total(1.2)], state)
+    assert [a.key for a in alerts] == ["ipo1:milestone:sub_total:1x"]
+    assert "gmp" not in alerts[0].title.lower() and "gmp" not in alerts[0].body.lower()
+    snap = snapshot_of(_total(1.2))
+    assert "gmp" not in snap
 
 
 # ---- first observation, missing data, text ----------------------------------------------------------
 
 def test_first_observation_stores_without_change_alerts_but_schedule_still_fires():
-    ipo = make_ipo(open_date=TODAY, gmp={"gmp": sourced(50.0)}, sub={"sub_total": sourced(40.0)})
+    ipo = make_ipo(open_date=TODAY, sub={"sub_total": sourced(40.0)})
     assert keys(run([ipo], MemState())) == ["ipo1:opens-today:2026-10-15"]
 
 
 def test_none_values_never_produce_alerts_or_crash():
     ipo = make_ipo(open_date=None, close_date=None, listing_date=None,
                    sub={"sub_qib": sourced(None), "sub_total": sourced(None)},
-                   gmp={"gmp": sourced(None)}, listing={})
-    state = MemState({"ipo1": {"status": "open", "gmp": 100.0, "sub": {"sub_qib": 0.2, "sub_total": 0.2}}})
+                   listing={})
+    state = MemState({"ipo1": {"status": "open", "sub": {"sub_qib": 0.2, "sub_total": 0.2}}})
     assert run([ipo], state) == []
 
 
 def test_snapshot_of_keeps_numbers_and_status_only():
-    snap = snapshot_of(make_ipo(sub={"sub_total": sourced(3.0), "sub_qib": sourced(None)},
-                                gmp={"gmp": sourced(20.0)}))
-    assert snap == {"status": "open", "gmp": 20.0, "sub": {"sub_total": 3.0, "sub_qib": None}}
+    snap = snapshot_of(make_ipo(sub={"sub_total": sourced(3.0), "sub_qib": sourced(None)}))
+    assert snap == {"status": "open", "sub": {"sub_total": 3.0, "sub_qib": None}}
 
 
 def test_evaluation_is_deterministic_for_the_same_inputs():
@@ -337,10 +295,10 @@ def test_quiet_hours_keep_closes_today_and_listing_day_loud():
     assert alerts == {"ipo1:closes-today:2026-10-15": 4, "ipo1:listing-today:2026-10-15": 4}
 
 
-def test_quiet_hours_silence_listing_tomorrow_and_gmp_flip():
-    ipo = make_ipo(listing_date=TODAY + timedelta(days=1), gmp={"gmp": sourced(-3.0)})
-    alerts = run([ipo], _prev_gmp(10.0), now=_at(23, 30))
-    assert sorted(a.priority for a in alerts) == [1, 1]
+def test_quiet_hours_silence_listing_tomorrow():
+    ipo = make_ipo(listing_date=TODAY + timedelta(days=1))
+    alerts = run([ipo], MemState(), now=_at(23, 30))
+    assert [a.priority for a in alerts] == [1]
 
 
 def test_quiet_hours_can_be_disabled_or_moved():
@@ -375,5 +333,5 @@ def test_data_source_down_alerts_once_per_source_per_day():
 
 
 def test_data_source_down_ignores_unrelated_warnings():
-    live = [make_ipo(warnings=["GMP sources disagree: 40 vs 70"])]
+    live = [make_ipo(warnings=["subscription sources differ by 30%: 4.0 vs 5.2"])]
     assert run(live, MemState()) == []

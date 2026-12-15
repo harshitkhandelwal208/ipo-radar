@@ -56,7 +56,7 @@ def choose_shrink(raw: pd.DataFrame) -> tuple[dict[str, float], dict[str, dict[s
 
 def _cache(base: pd.DataFrame, years) -> list[tuple]:
     """Design matrices per (test year, stage), built once so every trial only refits."""
-    expanded = F.asof_expand(base)
+    expanded = F.asof_expand(base, history=base)
     items = []
     for year in years:
         vocab = F.fit_vocab(base[base["listing_date"].dt.year < year])
@@ -65,6 +65,9 @@ def _cache(base: pd.DataFrame, years) -> list[tuple]:
             yrs = s["listing_date"].dt.year
             tr = s[(yrs < year) & s[F.TARGET_OPEN].notna()]
             te = s[(yrs == year) & s[F.TARGET_OPEN].notna()]
+            if "ipo_id" in tr.columns and "ipo_id" in te.columns and not tr.empty and not te.empty:
+                tr_ids = {F.canonical_ipo_id(x) for x in tr["ipo_id"] if F.canonical_ipo_id(x)}
+                te = te.loc[[F.canonical_ipo_id(x) not in tr_ids for x in te["ipo_id"]]]
             if len(tr) < MIN_STAGE_ROWS or te.empty:
                 continue
             items.append((F.design(tr, stage, vocab), F.to_model_scale(tr[F.TARGET_OPEN].to_numpy(float)),
@@ -89,6 +92,9 @@ def tuning_loss(tuning: dict, cache: list[tuple], seed: int) -> float:
 def search(base: pd.DataFrame, n_trials: int = SEARCH_TRIALS, timeout_s: float = SEARCH_BUDGET_S, seed: int = 7,
            years=SELECTION_YEARS) -> dict:
     """Best tuning on the selection blocks, with the default's loss for comparison and the full trial table."""
+    from ipo_radar.data import label_audit as LA
+
+    base = LA.validate_training_frame(base, source_label="search() input")
     cache = _cache(base, years)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=seed))

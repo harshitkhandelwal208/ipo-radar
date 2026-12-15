@@ -1,8 +1,8 @@
 """What training saves and serving loads.
 
 Every new field has a default, so older callers (the Kaggle job stubs, tests) that build a Bundle or StageModels with
-the original keyword arguments still work. An Ensemble wraps one model per training seed and answers the same
-predict/predict_proba calls as a single LightGBM model, so `models.q50.predict(X)` keeps working.
+the original keyword arguments still work. `BUNDLE_CONTRACT_VERSION` versions the active contract so bundles built with
+retired GMP features or contracts are refused before inference.
 """
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import numpy as np
 from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.isotonic import IsotonicRegression
 
-from ipo_radar.model.features import Vocab
+from ipo_radar.model.features import FEATURE_SCHEMA_VERSION, Vocab
+
+BUNDLE_CONTRACT_VERSION = 2
 
 
 class Ensemble:
@@ -56,8 +58,6 @@ class StageModels:
     ranges: dict[str, dict[str, tuple[float, float]]] = field(default_factory=dict)  # market -> feature -> (p1, p99)
     conf: dict[str, float] = field(default_factory=dict)      # segment (or ALL) -> conformal adjustment in pct points
     conf_n: dict[str, int] = field(default_factory=dict)      # out-of-fold residuals behind each adjustment
-    gmp_linear: list | None = None                # three linear quantile regressions (p10, p50, p90), pre_listing only
-    gmp_counts: dict[str, dict[int, int]] = field(default_factory=dict)  # segment -> listing year -> GMP rows
     open_median: dict[str, float] = field(default_factory=dict)   # segment (or ALL) -> training median open gain
 
 
@@ -78,6 +78,8 @@ class Bundle:
     shrink: dict[str, float] = field(default_factory=dict)           # stage -> w in p50' = w*p50 + (1-w)*median
     params: dict = field(default_factory=dict)                       # LightGBM overrides the bundle was trained with
     protocol: str = ""
+    contract_version: int = BUNDLE_CONTRACT_VERSION
+    feature_schema_version: str = FEATURE_SCHEMA_VERSION
 
     def set_models(self, name: str | None) -> dict[str, StageModels]:
         """Stage models of a named set; the pooled set when the name is missing or not trained."""

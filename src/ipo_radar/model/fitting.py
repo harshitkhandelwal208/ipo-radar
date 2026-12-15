@@ -5,8 +5,6 @@ close gain, and a classifier for 'opens above the issue price'. Calibration uses
 only from data listed before each inner block, so no calibrator sees the rows it is later judged on:
   - isotonic regression for the classifier probability;
   - conformal (CQR) adjustment of p10 and p90, per segment when a segment has enough residuals, else pooled.
-pre_listing also gets three linear quantile regressions on GMP%, log total subscription and an IN_SME dummy; the
-serving choice between GBM, linear and their average is set by the design.
 """
 from __future__ import annotations
 
@@ -16,7 +14,6 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import QuantileRegressor
 
 from ipo_radar.model import features as F
 from ipo_radar.model.bundle import Ensemble, StageModels
@@ -25,15 +22,12 @@ from ipo_radar.model.design import SEGMENTS, Design, segment_of
 MIN_STAGE_ROWS = 30          # fewer open-gain rows than this and the stage gets no model
 MIN_BLOCK_TRAIN = 60         # an inner calibration block needs at least this many earlier rows
 MIN_CAL_POINTS = 30          # fewer out-of-fold points and the classifier stays uncalibrated
-MIN_LINEAR_ROWS = 30         # GMP rows needed for the linear GMP model
 MIN_RANGE_ROWS = 20          # fewer values and no 1st-99th percentile range is stored
 MIN_SEG_RESID = 60           # out-of-fold residuals needed for a segment's own conformal adjustment
 COVERAGE_MIN = 0.5           # a core input counts only if the market has it for at least this share of rows
 CAL_BLOCKS = 3               # inner walk-forward blocks used for calibration
 QUICK_CAL_BLOCKS = 2
 NOMINAL_ALPHA = 0.2          # 80% intervals
-MONOTONE_FEATURES = ("gmp_pct_last",)
-LINEAR_COLS = ("gmp_pct_last", "log_sub_total", "is_in_sme")
 QUANTILES = (("q10", 0.1), ("q50", 0.5), ("q90", 0.9))
 
 
@@ -57,10 +51,10 @@ def lgb_params(n_rows: int, seed: int, quick: bool, monotone: list[int] | None =
 
 
 def monotone_vector(features: Sequence[str], enabled: bool) -> list[int] | None:
-    """+1 (increasing) for every log subscription feature and GMP; free (0) for everything else."""
+    """+1 (increasing) for every log subscription feature; free (0) for everything else."""
     if not enabled:
         return None
-    return [1 if (f.startswith("log_sub_") or f in MONOTONE_FEATURES) else 0 for f in features]
+    return [1 if f.startswith("log_sub_") else 0 for f in features]
 
 
 def _xy(rows: pd.DataFrame, stage: str, vocab: F.Vocab, target: str) -> tuple[pd.DataFrame, pd.Series]:
@@ -105,8 +99,9 @@ def inner_oof(rows: pd.DataFrame, stage: str, vocab: F.Vocab, spec: Design, seed
         tr, te = o[years < block], o[years == block]
         if len(tr) < MIN_BLOCK_TRAIN or te.empty:
             continue
-        Xtr, ytr = F.design(tr, stage, vocab), tr[F.TARGET_OPEN].to_numpy(float)
-        Xte, yte = F.design(te, stage, vocab), te[F.TARGET_OPEN].to_numpy(float)
+        inner_vocab = F.fit_vocab(tr)
+        Xtr, ytr = F.design(tr, stage, inner_vocab), tr[F.TARGET_OPEN].to_numpy(float)
+        Xte, yte = F.design(te, stage, inner_vocab), te[F.TARGET_OPEN].to_numpy(float)
         acc = np.zeros((len(te), 4))
         for seed in seeds:
             m = _fit_members(Xtr, F.to_model_scale(ytr), (ytr > 0).astype(int), None, None, mono, seed, quick, params)
@@ -167,58 +162,18 @@ def iso_from_oof(oof: pd.DataFrame) -> IsotonicRegression | None:
     return IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(oof["p_raw"].to_numpy(float), t)
 
 
-def _linear_matrix(X: pd.DataFrame, markets: np.ndarray) -> np.ndarray:
-    return np.column_stack([X["gmp_pct_last"].to_numpy(float), X["log_sub_total"].to_numpy(float),
-                            (markets == "IN_SME").astype(float)])
-
-
-def fit_gmp_linear(rows: pd.DataFrame, stage: str, vocab: F.Vocab) -> list | None:
-    """Linear quantile regressions (p10, p50, p90) of the open gain in percent on GMP%, log total subscription and an
-    IN_SME dummy. GMP exists only for India, so there is no GLOBAL dummy. pre_listing only."""
-    if stage != "pre_listing":
-        return None
-    X, y = _xy(rows, stage, vocab, F.TARGET_OPEN)
-    ok = (X["gmp_pct_last"].notna() & X["log_sub_total"].notna()).to_numpy()
-    if ok.sum() < MIN_LINEAR_ROWS:
-        return None
-    markets = rows.loc[X.index, "market"].astype(str).to_numpy()[ok]
-    A = _linear_matrix(X[ok], markets)
-    return [QuantileRegressor(quantile=q, alpha=0.0, solver="highs").fit(A, y.to_numpy()[ok])
-            for q in (0.1, 0.5, 0.9)]
-
-
-def raw_components(sm: StageModels, X: pd.DataFrame, gmp_mode: str = "gbm") -> dict[str, np.ndarray]:
-    """Open-gain quantiles (percent, sorted), calibrated-later probability and close median for design rows X.
-    gmp_mode other than 'gbm' uses the linear GMP model where GMP and subscription are present."""
+def raw_components(sm: StageModels, X: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Open-gain quantiles (percent, sorted), calibrated-later probability and close median for design rows X."""
     z = np.column_stack([sm.q10.predict(X), sm.q50.predict(X), sm.q90.predict(X)])
     gbm = np.sort(F.from_model_scale(z), axis=1)
-    pct = gbm.copy()
-    used = np.zeros(len(X), dtype=bool)
-    if gmp_mode in ("linear", "blend") and sm.gmp_linear is not None:
-        ok = (X["gmp_pct_last"].notna() & X["log_sub_total"].notna()).to_numpy()
-        if ok.any():
-            markets = X["market"].astype(object).to_numpy()[ok]
-            A = _linear_matrix(X[ok], markets)
-            lin = np.sort(np.column_stack([m.predict(A) for m in sm.gmp_linear]), axis=1)
-            pct[ok] = lin if gmp_mode == "linear" else 0.5 * (gbm[ok] + lin)
-            used = ok
     close = (F.from_model_scale(sm.close_q50.predict(X)) if sm.close_q50 is not None
              else np.full(len(X), np.nan))
-    return {"p10": pct[:, 0], "p50": pct[:, 1], "p90": pct[:, 2], "gbm": gbm,
-            "prob_raw": sm.clf.predict_proba(X)[:, 1], "close": close, "used_linear": used}
+    return {"p10": gbm[:, 0], "p50": gbm[:, 1], "p90": gbm[:, 2], "gbm": gbm,
+            "prob_raw": sm.clf.predict_proba(X)[:, 1], "close": close}
 
 
 def calibrate_prob(sm: StageModels, prob_raw: np.ndarray) -> np.ndarray:
     return sm.iso.predict(prob_raw) if sm.iso is not None else prob_raw
-
-
-def gmp_counts(rows: pd.DataFrame) -> dict[str, dict[int, int]]:
-    """GMP-bearing training IPOs (open-gain target present) per segment and listing year."""
-    g = rows[rows[F.TARGET_OPEN].notna() & rows["gmp_pct_last"].notna()]
-    out: dict[str, dict[int, int]] = {s: {} for s in SEGMENTS}
-    for seg, year in zip(_segments(g), g["listing_date"].dt.year.astype(int)):
-        out[seg][year] = out[seg].get(year, 0) + 1
-    return out
 
 
 def _core_and_ranges(X: pd.DataFrame, markets: np.ndarray, stage: str) -> tuple[dict, dict]:
@@ -277,7 +232,5 @@ def fit_stage(rows: pd.DataFrame, stage: str, vocab: F.Vocab, spec: Design, seed
         close_q50=ens("close") if close_ok else None, clf=ens("clf"), iso=iso_from_oof(oof),
         n_open=len(open_rows), n_close=len(cX), n_by_market={m: int((markets == m).sum()) for m in sorted(set(markets))},
         core=core, ranges=ranges, conf=conf, conf_n=conf_n,
-        gmp_linear=fit_gmp_linear(rows, stage, vocab),
-        gmp_counts=gmp_counts(rows) if stage == "pre_listing" else {},
         open_median=_open_medians(open_rows),
     )

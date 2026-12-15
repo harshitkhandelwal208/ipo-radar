@@ -453,3 +453,32 @@ def test_nse_layout_change_is_noted(nse_stub):
     nse_stub["payload"] = {"rows": []}
     points, notes = ctx._nse_previous_closes()
     assert points == {} and "layout changed" in notes[0]
+
+
+def test_point_in_time_context_rejects_multi_week_session_gap():
+    from datetime import datetime, timezone
+    import math
+
+    hist_days = pd.bdate_range("2026-07-01", "2026-10-13")
+    n_hist = len(hist_days)
+    idx_df = pd.concat(
+        [
+            _series("NIFTY50", hist_days, np.full(n_hist, 22700.0)),
+            _series("INDIAVIX", hist_days, np.full(n_hist, 14.0)),
+            _series("NIFTY50", [pd.Timestamp("2026-12-11")], [25921.8]),
+            _series("INDIAVIX", [pd.Timestamp("2026-12-11")], [14.85]),
+        ],
+        ignore_index=True,
+    )
+    res = ctx.point_in_time_context(
+        "IN_MAIN",
+        indices=idx_df,
+        cutoff_utc=datetime(2026, 12, 14, 5, 5, tzinfo=timezone.utc),
+        open_date=date(2026, 12, 15),
+    )
+    assert res["stale"] is True
+    assert res["status"] == "insufficient_market_history"
+    for col in ("idx_ret_5d", "idx_ret_10d", "idx_ret_20d", "idx_vol_20d", "idx_drawdown_60d"):
+        assert math.isnan(res[col]), col
+    assert res["vix_level"] == pytest.approx(14.85)
+    assert any("missing session gap" in n for n in res["context_notes"])

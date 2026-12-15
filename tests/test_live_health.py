@@ -11,12 +11,14 @@ from ipo_radar.live import _http, health
 pytestmark = pytest.mark.usefixtures("live_isolation")
 
 
-def _world(monkeypatch, overrides=None):
+def _world(monkeypatch, overrides=None, seen_hosts=None):
     """Routes each host to a canned answer. overrides maps a host to a status code or 'timeout'."""
     overrides = overrides or {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         host = request.url.host
+        if seen_hosts is not None:
+            seen_hosts.append(host)
         if overrides.get(host) == "timeout":
             raise httpx.ReadTimeout("slow", request=request)
         if host in overrides:
@@ -35,9 +37,6 @@ def _world(monkeypatch, overrides=None):
     monkeypatch.setattr(_http, "make_client",
                         lambda transport=None, user_agent=_http.BROWSER_UA: real(
                             transport=httpx.MockTransport(handler), user_agent=user_agent))
-    fake_gmp = types.ModuleType("ipo_radar.live.gmp")
-    fake_gmp.fetch = lambda: {"demo": []}
-    monkeypatch.setitem(sys.modules, "ipo_radar.live.gmp", fake_gmp)
 
 
 def _by_name(rows):
@@ -45,12 +44,14 @@ def _by_name(rows):
 
 
 def test_all_sources_ok(monkeypatch):
-    _world(monkeypatch)
+    seen: list[str] = []
+    _world(monkeypatch, seen_hosts=seen)
     rows = _by_name(health.check_sources())
-    assert set(rows) == {"nse", "chittorgarh", "gmp", "ntfy"}
+    assert set(rows) == {"nse", "chittorgarh", "ntfy"}
     assert all(r.ok for r in rows.values())
     assert all(r.last_success is not None and r.latency_ms is not None for r in rows.values())
     assert rows["ntfy"].detail.startswith("ntfy.sh health")
+    assert set(seen) <= {"www.nseindia.com", "www.chittorgarh.com", "ntfy.sh"}
 
 
 def test_blocked_nse_is_reported_not_raised(monkeypatch):
@@ -69,13 +70,6 @@ def test_ntfy_server_error_is_reported(monkeypatch):
     _world(monkeypatch, {"ntfy.sh": 500})
     row = _by_name(health.check_sources())["ntfy"]
     assert row.ok is False and "HTTP 500" in row.detail
-
-
-def test_missing_gmp_module_is_reported(monkeypatch):
-    _world(monkeypatch)
-    monkeypatch.setitem(sys.modules, "ipo_radar.live.gmp", None)
-    row = _by_name(health.check_sources())["gmp"]
-    assert row.ok is False and "GMP module not available" in row.detail
 
 
 def test_unexpected_check_error_never_escapes(monkeypatch):

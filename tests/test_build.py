@@ -31,10 +31,10 @@ def test_output_has_exact_schema_order_and_dtypes():
 
 def test_missing_schema_columns_are_added_as_nan_and_noted():
     frames = _frames()
-    frames["global"] = frames["global"].drop(columns=["gmp_last", "pe_issue"])
+    frames["global"] = frames["global"].drop(columns=["roe", "pe_issue"])
     df, report = B.build_frame(frames)
-    assert df["gmp_last"].isna().all() or df.loc[df["market"] == "US", "gmp_last"].isna().all()
-    assert any("pe_issue" in n for n in report.notes)
+    assert df["roe"].isna().all()
+    assert any("pe_issue" in n and "roe" in n for n in report.notes)
 
 
 def test_unknown_market_raises_clearly():
@@ -141,20 +141,30 @@ def test_markets_used_are_the_schema_markets():
 
 
 # ---- placeholder zeros ------------------------------------------------------------------------------
-def test_exact_zero_listing_gain_and_gmp_are_blanked_and_counted_not_trained_as_flat():
+def test_exact_zero_listing_gain_is_blanked_and_counted_not_trained_as_flat():
     frames = _frames()
     india = frames["india"].copy()
     india.loc[0, "list_open_gain_pct"] = 0.0      # placeholder: a missing code written as 0
-    india.loc[1, "gmp_last"] = 0.0
     india.loc[2, "list_close_gain_pct"] = 4.5     # a real non-zero value must survive
     frames["india"] = india
     df, report = B.build_frame(frames)
     by_id = df.set_index("ipo_id")
     assert np.isnan(by_id.loc[india.loc[0, "ipo_id"], "list_open_gain_pct"])
-    assert np.isnan(by_id.loc[india.loc[1, "ipo_id"], "gmp_last"])
     assert by_id.loc[india.loc[2, "ipo_id"], "list_close_gain_pct"] == 4.5
     assert report.blanked["list_open_gain_pct exactly 0 (placeholder)"] >= 1
-    assert report.blanked["gmp_last exactly 0 (placeholder)"] >= 1
+    assert not any("gmp" in c for c in df.columns)
+
+
+def test_legacy_gmp_columns_are_ignored_on_import():
+    frames = _frames()
+    india = frames["india"].copy()
+    india["gmp_last"] = 123.0
+    india["gmp_pct_last"] = 25.0
+    frames["india"] = india
+    df, report = B.build_frame(frames)
+    assert "gmp_last" not in df.columns and "gmp_pct_last" not in df.columns
+    assert list(df.columns) == ALL_COLS
+    assert any("columns not in the schema dropped" in n and "gmp_last" in n for n in report.notes)
 
 
 def test_exact_zero_subscription_multiples_are_blanked_including_day_columns():
@@ -174,3 +184,33 @@ def test_exact_zero_subscription_multiples_are_blanked_including_day_columns():
     assert report.blanked["sub_total exactly 0 (placeholder)"] >= 1
     assert report.blanked["sub_qib_d1 exactly 0 (placeholder)"] >= 1
     assert report.blanked["sub_retail exactly 0 (placeholder)"] >= 1
+
+
+def test_verified_flat_open_is_retained_while_unverified_and_disputed_stay_blank():
+    frames = _frames()
+    india = frames["india"].copy()
+    india["_open_label_status"] = "valid_nonzero"
+    verified_id = str(india.loc[0, "ipo_id"])
+    placeholder_id = str(india.loc[1, "ipo_id"])
+    disputed_id = str(india.loc[2, "ipo_id"])
+    bad_denom_id = str(india.loc[3, "ipo_id"])
+
+    india.loc[0, "list_open_gain_pct"] = 0.0
+    india.loc[0, "_open_label_status"] = "verified_flat"
+    india.loc[1, "list_open_gain_pct"] = 0.0
+    india.loc[1, "_open_label_status"] = "placeholder_zero"
+    india.loc[2, "list_open_gain_pct"] = 25.0
+    india.loc[2, "_open_label_status"] = "disputed"
+    india.loc[3, "issue_price"] = -10.0
+    india.loc[3, "list_open_gain_pct"] = 12.0
+    frames["india"] = india
+
+    df, report = B.build_frame(frames)
+    by_id = df.set_index("ipo_id")
+    assert by_id.loc[verified_id, "list_open_gain_pct"] == 0.0
+    assert np.isnan(by_id.loc[placeholder_id, "list_open_gain_pct"])
+    assert np.isnan(by_id.loc[disputed_id, "list_open_gain_pct"])
+    assert np.isnan(by_id.loc[bad_denom_id, "list_open_gain_pct"])
+    assert report.flagged["list_open_gain_pct verified flat (kept)"] == 1
+    assert report.label_audit["summary_before_after"]["after_open_verified_flat"] == 1
+    assert disputed_id in set(report.quarantine["ipo_id"])

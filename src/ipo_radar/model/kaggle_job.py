@@ -376,9 +376,12 @@ def main():
         manifest = check_inputs(base)
         sys.dont_write_bytecode = True  # the input mount is read-only and must not gain __pycache__ folders
         sys.path.insert(0, str(base / manifest["source_dir"]))
+        from ipo_radar import config as ipo_config
+        from ipo_radar.data import label_audit
         from ipo_radar.model import train, tune
 
-        df = pd.read_parquet(base / "ipos.parquet")
+        ipo_config.INDICES_PARQUET = base / "indices.parquet"
+        df = label_audit.load_training_parquet(base / "ipos.parquet", check_manifest=False)
         indices = pd.read_parquet(base / "indices.parquet")
         log.info("run %s: %d IPO rows, %d index rows", RUN_ID, len(df), len(indices))
         best, trials = tune.search(df, n_trials=PROFILE["n_trials"], seed=PROFILE["seed"],
@@ -654,8 +657,10 @@ def bundle_predictions(loaded: Any, sample: pd.DataFrame) -> list[float]:
     """
     bundle_mod = importlib.import_module("ipo_radar.model.bundle")
     features = importlib.import_module("ipo_radar.model.features")
+    predict = importlib.import_module("ipo_radar.model.predict")
     if not isinstance(loaded, bundle_mod.Bundle):
         raise TypeError(f"the file holds a {type(loaded).__name__}, not a model Bundle")
+    predict.validate_bundle(loaded, label="kaggle bundle")
     expanded = features.asof_expand(sample)
     values: list[float] = []
     for stage, models in loaded.stages.items():

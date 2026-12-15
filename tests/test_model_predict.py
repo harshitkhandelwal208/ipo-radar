@@ -80,13 +80,9 @@ def test_day1_snapshot_beats_the_last_day_rule():
     assert stage == "day1" and P.LAST_DAY_CAVEAT not in notes
 
 
-def test_closed_issue_uses_close_or_pre_listing_with_a_gmp_caveat():
+def test_closed_issue_always_uses_close_stage():
     stage, notes = P.choose_stage(_ipo(status="closed", sub={"sub_total": Sourced(10.0, "nse")}))
     assert stage == "close" and notes == []
-    stage, notes = P.choose_stage(_ipo(status="closed", sub={"sub_total": Sourced(10.0, "nse")},
-                                       gmp={"gmp_pct": Sourced(12.0, "gmp")}))
-    assert stage == "pre_listing"
-    assert any("earlier than the final pre-listing reading" in n for n in notes)
 
 
 def test_closed_without_final_subscription_is_noted():
@@ -166,7 +162,7 @@ def test_prediction_fields_have_the_schema_types():
     assert isinstance(p, Prediction)
     assert p.as_of == "pre_open" and p.model_version == "stub-1"
     assert 0.0 <= p.p_positive_open <= 1.0
-    assert p.close_gain_pct_p50 is None and p.baseline_gmp_pct is None
+    assert p.close_gain_pct_p50 is None and not hasattr(p, "baseline_gmp_pct")
     assert len(p.drivers) <= P.TOP_DRIVERS
 
 
@@ -183,7 +179,16 @@ def test_unknown_stage_is_rejected():
 
 def test_no_stage_at_or_before_the_requested_one_is_a_missing_model():
     bundle = _stub_bundle()
-    bundle = dataclasses.replace(bundle, stages={"close": bundle.stages["pre_open"]})
+    bundle = dataclasses.replace(
+        bundle,
+        stages={
+            "close": dataclasses.replace(
+                bundle.stages["pre_open"],
+                stage="close",
+                features=F.stage_features("close"),
+            )
+        },
+    )
     with pytest.raises(ModelNotTrained, match="no model covers"):
         P.predict(_ipo(), as_of="pre_open", bundle=bundle, context=CONTEXT)
 
@@ -301,13 +306,73 @@ def test_drivers_are_ordered_by_size_and_limited(real_bundle):
     assert len(p.drivers) <= P.TOP_DRIVERS
 
 
-def test_live_gmp_and_pre_listing_prediction_round_trip(real_bundle):
+def test_closed_prediction_round_trip(real_bundle):
     live = _ipo(status="closed", listing_date=date(2026, 10, 27),
                 sub={"sub_total": Sourced(30.0, "nse"), "sub_qib": Sourced(4.0, "nse"),
-                     "sub_retail": Sourced(20.0, "nse")},
-                gmp={"gmp": Sourced(20.0, "gmp"), "gmp_pct": Sourced(20.0, "gmp")})
+                     "sub_retail": Sourced(20.0, "nse")})
     p = P.predict(live, bundle=real_bundle, context=CONTEXT)
-    assert p.as_of == "pre_listing" and p.baseline_gmp_pct == 20.0
+    assert p.as_of == "close"
     assert p.open_gain_pct_p10 <= p.open_gain_pct_p50 <= p.open_gain_pct_p90
     assert 0.0 <= p.p_positive_open <= 1.0
     assert p.close_gain_pct_p50 is not None
+
+
+@pytest.mark.parametrize("mutator, pattern", [
+    (lambda b: dataclasses.replace(b, contract_version=1), "incompatible contract version"),
+    (lambda b: dataclasses.replace(b, design={**b.design, "gmp_model": "blend"}), "retired GMP"),
+    (lambda b: dataclasses.replace(b, stages={**b.stages, "pre_listing": b.stages["pre_open"]}), "pre_listing"),
+    (lambda b: dataclasses.replace(
+        b,
+        stages={"pre_open": dataclasses.replace(b.stages["pre_open"], features=[*b.stages["pre_open"].features, "gmp_pct_last"])},
+    ), "GMP feature"),
+])
+def test_legacy_and_gmp_bundles_are_refused_before_inference(tmp_path, mutator, pattern):
+    import joblib
+    bad = mutator(_stub_bundle())
+    joblib.dump(bad, tmp_path / "bundle.joblib")
+    with pytest.raises(ModelNotTrained, match=pattern):
+        P.load_model(tmp_path)
+    with pytest.raises(ModelNotTrained, match=pattern):
+        P.predict(_ipo(), bundle=bad, context=CONTEXT)
+
+
+def test_pre_listing_explicit_request_and_listing_today_reuse_closing_estimate_honestly(real_bundle):
+    live = _ipo(
+        status="listing_today",
+        listing_date=date(2026, 10, 27),
+        sub={"sub_total": Sourced(25.0, "nse"), "sub_qib": Sourced(5.0, "nse"), "sub_retail": Sourced(15.0, "nse")},
+    )
+    stage_chosen, _ = P.choose_stage(live)
+    assert stage_chosen == "pre_listing"
+
+    p_close = P.predict(live, as_of="close", bundle=real_bundle, context=CONTEXT)
+    p_pre = P.predict(live, as_of="pre_listing", bundle=real_bundle, context=CONTEXT)
+    p_auto = P.predict(live, bundle=real_bundle, context=CONTEXT)
+
+    assert p_pre.as_of == "close"
+    assert p_pre.requested_as_of == "pre_listing"
+    assert p_pre.is_reused_estimate is True
+    assert p_pre.source_stage == "close"
+    assert P.REUSED_CLOSE_CAVEAT in p_pre.caveats
+    assert p_pre.open_gain_pct_p50 == pytest.approx(p_close.open_gain_pct_p50)
+    assert p_pre.p_positive_open == pytest.approx(p_close.p_positive_open)
+    assert p_auto.requested_as_of == "pre_listing" and p_auto.is_reused_estimate is True
+
+    # CLI analysis & render expose reuse metadata explicitly
+    from datetime import datetime, timezone
+    from ipo_radar.cli.analysis import build_analysis
+    from ipo_radar.cli.render import show_view
+    from ipo_radar.cli.ui import Ui
+    from rich.console import Console
+
+    analysis = build_analysis(live, p_pre, now=datetime(2026, 10, 27, 3, 30, tzinfo=timezone.utc))
+    assert analysis.model is not None and analysis.model.is_reused_estimate is True
+    assert analysis.model.source_stage == "close"
+    assert analysis.model.requested_as_of == "pre_listing"
+
+    con = Console(record=True, width=100)
+    ui = Ui(plain=True)
+    con.print(show_view(analysis, ui=ui, width=100, model_message=None, history_note=None))
+    rendered = con.export_text()
+    assert "reused at pre_listing" in rendered
+    assert "not a newly trained pre_listing model" in rendered

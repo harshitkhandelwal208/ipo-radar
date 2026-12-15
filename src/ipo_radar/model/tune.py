@@ -115,17 +115,19 @@ def _features():
     return importlib.import_module("ipo_radar.model.features")
 
 
-def _prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, pd.DataFrame]:
-    """Features, target, listing dates and (market, survivor flag) for rows with a known target and listing date.
-
-    features.make_xy drops rows without a target, so rows are matched back by their index label (asof_expand gives
-    a unique index). A label that is not in the input is an error: it would mean the wrong row's date is used.
-    """
+def _prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, pd.DataFrame, pd.DataFrame | None]:
+    """Features, target, listing dates, meta, and raw stage rows (when full features module is active)."""
     for col in (TARGET, DATE_COL):
         if col not in df.columns:
             raise ValueError(f"search needs column {col!r}")
+    from ipo_radar.data import label_audit as LA
+
+    df = LA.validate_training_frame(df, source_label="tune.search() input")
     feats = _features()
-    expanded = feats.asof_expand(df)
+    try:
+        expanded = feats.asof_expand(df, history=df)
+    except TypeError:
+        expanded = feats.asof_expand(df)
     rows = expanded[expanded["as_of"].astype(str) == SEARCH_STAGE]
     if not rows.index.is_unique:
         raise ValueError("features.asof_expand must return a unique index")
@@ -145,15 +147,39 @@ def _prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, pd
         "market": picked["market"].astype(str).to_numpy()[keep],
         "survivor": picked["source"].astype(str).str.contains(SURVIVOR_TAG, regex=False).to_numpy()[keep],
     })
-    return X.iloc[np.flatnonzero(keep)], y_arr[keep], dates[keep], meta
+    kept_rows = picked.iloc[np.flatnonzero(keep)].reset_index(drop=True) if hasattr(feats, "fit_vocab") and hasattr(feats, "design") else None
+    return X.iloc[np.flatnonzero(keep)], y_arr[keep], dates[keep], meta, kept_rows
 
 
-def _evaluate(X, y: np.ndarray, folds, params: dict[str, Any], seed: int) -> dict[str, float]:
+def _fold_matrices(
+    X: pd.DataFrame,
+    raw_rows: pd.DataFrame | None,
+    folds: list[tuple[np.ndarray, np.ndarray]],
+) -> list[tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray]]:
+    """Build fold-scoped (Xtr, Xva, train_idx, valid_idx) with Vocab fitted strictly on each training fold."""
+    feats = _features()
+    has_vocab = raw_rows is not None and hasattr(feats, "fit_vocab") and hasattr(feats, "design")
+    out: list[tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray]] = []
+    for train, valid in folds:
+        if has_vocab:
+            assert raw_rows is not None
+            tr_rows = raw_rows.iloc[train]
+            va_rows = raw_rows.iloc[valid]
+            vocab = feats.fit_vocab(tr_rows)
+            Xtr = feats.design(tr_rows, SEARCH_STAGE, vocab)
+            Xva = feats.design(va_rows, SEARCH_STAGE, vocab)
+        else:
+            Xtr = X.iloc[train]
+            Xva = X.iloc[valid]
+        out.append((Xtr, Xva, train, valid))
+    return out
+
+
+def _evaluate(fold_data, y: np.ndarray, params: dict[str, Any], seed: int) -> dict[str, float]:
     """Pooled out-of-sample pinball (p50) and coverage over all validation rows of all folds."""
     ys, preds = [], {q: [] for q in QUANTILES}
-    for train, valid in folds:
-        Xtr, ytr = X.iloc[train], y[train]
-        Xva = X.iloc[valid]
+    for Xtr, Xva, train, valid in fold_data:
+        ytr = y[train]
         for q in QUANTILES:
             model = build_regressor(params, q, seed)
             model.fit(Xtr, ytr)
@@ -180,14 +206,15 @@ def search(df: pd.DataFrame, n_trials: int, seed: int, time_budget_s: float | No
         raise ValueError("n_trials must be at least 1")
     import optuna
 
-    X, y, dates, _ = _prepare(df)
+    X, y, dates, _, raw_rows = _prepare(df)
     folds = walk_forward_folds(dates, n_folds)
+    fold_data = _fold_matrices(X, raw_rows, folds)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=seed))
 
     def objective(trial) -> float:
         params = {name: _suggest(trial, name, spec) for name, spec in SPACE.items()}
-        metrics = _evaluate(X, y, folds, params, seed)
+        metrics = _evaluate(fold_data, y, params, seed)
         for key, value in metrics.items():
             if key != "score":
                 trial.set_user_attr(key, value)
@@ -210,7 +237,7 @@ def fold_counts(df: pd.DataFrame, n_folds: int = N_FOLDS) -> pd.DataFrame:
     Shown so a thin block is visible rather than hidden: a market with few validation rows in a fold says little
     about that fold. Folds are numbered in the order they are used (folds too small to score are not numbered).
     """
-    _, _, dates, meta = _prepare(df)
+    _, _, dates, meta, _ = _prepare(df)
     rows = []
     for number, (train, valid) in enumerate(walk_forward_folds(dates, n_folds), start=1):
         for split, idx in (("train", train), ("valid", valid)):

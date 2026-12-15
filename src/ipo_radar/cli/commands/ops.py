@@ -26,6 +26,8 @@ from ipo_radar.cli import backend, fmt, render
 from ipo_radar.cli.analysis import to_jsonable
 from ipo_radar.cli.render import DIM, WARN, Check
 from ipo_radar.cli.ui import EXIT_OK, PlainOption, Ui, fail, not_available, ui_from
+from ipo_radar.redact import redact_diagnostic, redact_mapping
+from ipo_radar.schema import CONTRACT_VERSION, SourceTelemetry
 
 data_app = typer.Typer(help="Build and inspect the data files.", no_args_is_help=True)
 
@@ -63,6 +65,15 @@ def _history_frame(ui: Ui):  # type: ignore[no-untyped-def]
         return backend.load_history()
     except backend.HistoryMissing:
         not_available(ui, "the history table is not built yet: run `ipo data build` first")
+
+
+def _training_frame(ui: Ui):  # type: ignore[no-untyped-def]
+    try:
+        return backend.load_training_history()
+    except backend.HistoryMissing:
+        not_available(ui, "the history table is not built yet: run `ipo data build` first")
+    except ValueError as exc:
+        fail(ui, f"training input rejected: {exc}")
 
 
 @data_app.command("build")
@@ -105,7 +116,7 @@ def train(
         ui.console().print(Text(f"kaggle run folder: {run_dir}"))
         return
     run_train = _function_or_exit(ui, "ipo_radar.model.train", "train", "model training")
-    df = _history_frame(ui)
+    df = _training_frame(ui)
     kwargs: dict[str, Any] = {"quick": quick}
     if out_dir is not None:
         kwargs["out_dir"] = out_dir
@@ -135,10 +146,10 @@ def evaluate(
     plain: PlainOption = False,
     quick: bool = typer.Option(False, "--quick", help="Fewer trees and one seed: a fast pass, same report."),
 ) -> None:
-    """Walk-forward evaluation against the GMP and training-median baselines. Writes docs/MODEL_REPORT.md."""
+    """Walk-forward evaluation against the training-median baseline. Writes docs/MODEL_REPORT.md."""
     ui = ui_from(ctx, plain)
     run_eval = _function_or_exit(ui, "ipo_radar.model.evaluate", "evaluate", "model evaluation")
-    df = _history_frame(ui)
+    df = _training_frame(ui)
     try:
         result = run_eval(df, quick=quick)
     except Exception as exc:
@@ -255,15 +266,40 @@ def _model_check() -> list[Check]:
     return [Check("model", "ok", "; ".join(parts))]
 
 
-def _source_checks() -> list[Check]:
-    out = []
+def _source_checks() -> tuple[list[Check], list[SourceTelemetry]]:
+    checks: list[Check] = []
+    telemetry: list[SourceTelemetry] = []
     for h in backend.check_sources():
+        detail = redact_diagnostic(h.detail)
+        last_success = h.last_success.isoformat() if h.last_success else None
         if h.ok:
-            out.append(Check(f"source {h.name}", "ok", f"{h.detail} ({h.latency_ms:.0f} ms)"))
+            latency_text = f"{h.latency_ms:.0f} ms" if h.latency_ms is not None else "ok"
+            checks.append(Check(f"source {h.name}", "ok", f"{detail} ({latency_text})"))
+            telemetry.append(SourceTelemetry(
+                name=h.name,
+                state="ok",
+                ok=True,
+                latency_ms=h.latency_ms,
+                detail=detail,
+                last_success=last_success,
+                row_count=getattr(h, "row_count", None),
+                parser_failures=int(getattr(h, "parser_failures", 0) or 0),
+            ))
         else:
-            out.append(Check(f"source {h.name}", "fail", h.detail[:100],
-                             "try again later; check your connection"))
-    return out
+            fix = "try again later; check your connection"
+            checks.append(Check(f"source {h.name}", "fail", detail[:100], fix))
+            telemetry.append(SourceTelemetry(
+                name=h.name,
+                state="down",
+                ok=False,
+                latency_ms=h.latency_ms,
+                detail=detail,
+                fix=fix,
+                last_success=last_success,
+                row_count=getattr(h, "row_count", None),
+                parser_failures=int(getattr(h, "parser_failures", 0) or 0),
+            ))
+    return checks, telemetry
 
 
 def _notifier_check() -> list[Check]:
@@ -278,7 +314,7 @@ def _config_check() -> list[Check]:
     if not path.exists():
         return [Check("config file", "optional", f"none yet ({path})")]
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
-        return [Check("config file", "warn", f"{path} is readable by other users (it may hold tokens)",
+        return [Check("config file", "warn", f"{path} is readable by other users (it may hold credentials)",
                       f"chmod 600 {path}")]
     return [Check("config file", "ok", f"{path}, private to you")]
 
@@ -297,15 +333,58 @@ def doctor(
     """Check Python packages, data files, the model, each live source, phone alerts and the config."""
     ui = ui_from(ctx, plain)
     checks: list[Check] = []
+    source_telemetry: list[SourceTelemetry] = []
+    _, m_status = backend.model_status()
+
+    def _run_sources() -> list[Check]:
+        src_checks, telemetry = _source_checks()
+        source_telemetry.extend(telemetry)
+        return src_checks
+
     for name, fn in (("python", _python_check), ("packages", _dependency_checks), ("data", _data_checks),
-                     ("model", _model_check), ("sources", _source_checks), ("alerts", _notifier_check),
+                     ("model", _model_check), ("sources", _run_sources), ("alerts", _notifier_check),
                      ("config", _config_check), ("timer", _timer_check)):
         checks += _safe(name, fn)
     failed = [c for c in checks if c.result == "fail"]
     if as_json:
-        typer.echo(json.dumps({"ok": not failed, "checks": to_jsonable(checks)}, ensure_ascii=False, indent=2))
+        payload = {
+            "contract_version": CONTRACT_VERSION,
+            "schema_version": CONTRACT_VERSION,
+            "ok": not failed,
+            "checks": checks,
+            "sources": source_telemetry,
+            "model_status": m_status,
+            "diagnostics": {
+                "snapshots": backend.snapshot_stats(),
+                "parser_failures": sum(s.parser_failures for s in source_telemetry),
+            },
+        }
+        typer.echo(json.dumps(redact_mapping(to_jsonable(payload)), ensure_ascii=False, indent=2))
     else:
         ui.console().print(render.checks_table(checks, ui))
         ui.console().print(Text(f"\n{len(failed)} failing check(s)" if failed else "\nall required checks pass",
                                 style=DIM))
     raise typer.Exit(1 if failed else EXIT_OK)
+
+
+def model_status_cmd(
+    ctx: typer.Context,
+    plain: PlainOption = False,
+    as_json: bool = typer.Option(False, "--json", help="Print model availability as JSON."),
+) -> None:
+    """Report local model availability, bundle version and fallback status."""
+    ui = ui_from(ctx, plain)
+    _, status = backend.model_status()
+    payload = {
+        "contract_version": CONTRACT_VERSION,
+        "schema_version": CONTRACT_VERSION,
+        **to_jsonable(status),
+    }
+    if as_json:
+        typer.echo(json.dumps(redact_mapping(payload), ensure_ascii=False, indent=2))
+        return
+    if status.available:
+        ui.console().print(Text(f"model {status.status}: version {status.version or 'unknown'} "
+                                f"(trained {status.trained_at or 'unknown'}, rows {status.n_rows or 0})"))
+    else:
+        ui.console().print(Text(f"model {status.status}: {status.message}", style=WARN))

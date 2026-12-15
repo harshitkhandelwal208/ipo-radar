@@ -3,7 +3,7 @@
 Reads only data/processed/ipos.parquet. It never reads the live caches or the sqlite history. Everything here is
 descriptive, or a rank correlation or regression on the observed table. Nothing is a forecast or a trading rule.
 
-Conventions. NaN is missing. The build blanks exact-zero gain and GMP placeholders (rule `<col> exactly 0
+Conventions. NaN is missing. The build blanks exact-zero gain placeholders (rule `<col> exactly 0
 (placeholder)`); a 0 subscription multiple is a missing code the build does not blank. This module sets any exact
 zero it reads to NaN and counts it. Intervals are 95% percentile
 bootstraps over IPOs, drawn from one generator with a fixed seed, so a rerun gives the same file. Cells with fewer
@@ -31,17 +31,16 @@ OUT = config.ROOT / "docs" / "RESEARCH.md"
 MARKETS = ("IN_MAIN", "IN_SME", "US", "HK", "OTHER")
 INDIA = ("IN_MAIN", "IN_SME")
 OPEN, CLOSE = "list_open_gain_pct", "list_close_gain_pct"
-# Placeholders the build blanks (data/processed/COVERAGE.md, built 2026-10-18). Static: the report quotes them.
-BUILD_BLANKED = {"open": 389, "high": 45, "low": 75, "close": 128, "gmp_last": 50, "gmp_pct_last": 50}
+# Historical pre-Task-03 placeholder counts recorded in COVERAGE.md (2026-10-18).
+BUILD_BLANKED = {"open": 389, "high": 45, "low": 75, "close": 128}
 CATEGORIES = [("sub_qib", "QIB"), ("sub_nii", "NII (HNI)"), ("sub_snii", "sNII"), ("sub_bnii", "bNII"),
               ("sub_retail", "retail"), ("sub_employee", "employee"), ("sub_shareholder", "shareholder"),
               ("sub_total", "total")]
 MULT_EDGES = [0, 1, 3, 10, 30, 100, np.inf]
 MULT_LABELS = ["<1x", "1-3x", "3-10x", "10-30x", "30-100x", ">100x"]
 COVERAGE_FIELDS = [OPEN, CLOSE, "sub_qib", "sub_nii", "sub_snii", "sub_bnii", "sub_retail", "sub_employee",
-                   "sub_shareholder", "sub_total", "gmp_pct_last", "idx_ret_20d", "vix_level", "issue_size_m",
+                   "sub_shareholder", "sub_total", "idx_ret_20d", "vix_level", "issue_size_m",
                    "fresh_issue_pct", "ofs_pct", "price_high"]
-GMP_YEARS = range(2019, 2025)
 TEXT_COLS = {"market", "country", "exchange", "company", "symbol", "sector", "currency", "source", "source_url",
              "ipo_id", "open_date", "close_date", "listing_date", "n_missing_core"}
 
@@ -234,14 +233,13 @@ def _prepare(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         df[c] = pd.to_datetime(df[c], errors="coerce")
     df["market"] = df["market"].astype("object")
     zeroed: dict[str, dict] = {}
-    for c in [OPEN, CLOSE, "gmp_pct_last", *SUB_COLS]:
+    for c in [OPEN, CLOSE, *SUB_COLS]:
         mask = df[c] == 0
         zeroed[c] = df.loc[mask].groupby("market").size().to_dict() if mask.any() else {}
         df.loc[mask, c] = np.nan
     df["year"] = df["listing_date"].dt.year
     for c in SUB_COLS:
         df["ln_" + c[4:]] = np.log(df[c].where(df[c] > 0))
-    df["gmp"] = df["gmp_pct_last"]
     df["px_join"] = df["source"].astype("object").fillna("").str.contains("px_join")
     return df, {"absent": absent, "zeroed": zeroed}
 
@@ -303,12 +301,12 @@ class _Analysis:
             yrs = g["year"].dropna()
             span = f"{int(yrs.min())}-{int(yrs.max())}" if len(yrs) else "no rows"
             rows.append([m, len(g), span, int(g[OPEN].notna().sum()), int(g[CLOSE].notna().sum()),
-                         int(g["gmp"].notna().sum()), int(g["sub_qib"].notna().sum()),
+                         int(g["sub_qib"].notna().sum()),
                          int(g["sub_retail"].notna().sum()), int(g["sub_total"].notna().sum()),
                          int(g["vix_level"].notna().sum()), int(g["px_join"].sum())])
         self.add("Rows per market. Counts are non-null values; NaN is missing. `+px_join` marks IPOs whose prices came "
                  "from a joined price file, a selected subset (docs/data_sources/global.md).\n")
-        self.table(["market", "IPOs", "listing years", "open gain", "close gain", "GMP", "QIB", "retail", "total sub",
+        self.table(["market", "IPOs", "listing years", "open gain", "close gain", "QIB", "retail", "total sub",
                     "VIX context", "+px_join"], rows)
         yrows = []
         for y in sorted(int(v) for v in df["year"].dropna().unique()):
@@ -326,16 +324,13 @@ class _Analysis:
             for y in sorted(int(v) for v in g["year"].dropna().unique()):
                 s = g[g["year"] == y]
                 cy.append([y, len(s)] + [_pct(s[c].notna().mean()) for c in
-                                         ("sub_qib", "sub_nii", "sub_snii", "sub_retail", "sub_total", "gmp")])
+                                         ("sub_qib", "sub_nii", "sub_snii", "sub_retail", "sub_total")])
             self.add(f"Category coverage by listing year, {m} (share of that year's rows):\n")
-            self.table(["year", "n", "QIB", "NII", "sNII", "retail", "total", "GMP"], cy)
+            self.table(["year", "n", "QIB", "NII", "sNII", "retail", "total"], cy)
 
         sme = self.mk("IN_SME")
         self.facts["sme_qib_2023"] = _share(sme[sme["year"] == 2023], "sub_qib")
         self.facts["sme_qib_late"] = _share(sme[sme["year"] >= 2024], "sub_qib")
-        gmp_years = df.loc[df["gmp"].notna(), "year"].dropna()
-        self.facts["gmp_years"] = (int(gmp_years.min()), int(gmp_years.max())) if len(gmp_years) else None
-        self.facts["gmp_n"] = int(df["gmp"].notna().sum())
         us_years = sorted(int(v) for v in self.mk("US")["year"].dropna().unique())
         self.facts["us_gap_years"] = ([y for y in range(us_years[0], us_years[-1] + 1) if y not in us_years]
                                       if us_years else [])
@@ -350,12 +345,13 @@ class _Analysis:
         self.add(f"- Schema columns missing from this table: {', '.join(absent) if absent else 'none'}. A missing column "
                  "is read as all-NaN, so the sections that need it print 'n<20' or 'no rows'.")
         zrows = []
-        for c in [OPEN, CLOSE, "gmp_pct_last", *SUB_COLS]:
+        for c in [OPEN, CLOSE, *SUB_COLS]:
             z = self.meta["zeroed"].get(c, {})
             if z:
                 zrows.append([c] + [z.get(m, 0) for m in MARKETS] + [sum(z.values())])
-        self.add("- Exact-zero placeholders. The build blanks a 0 in the gain and GMP columns (rule `<col> exactly 0 "
-                 "(placeholder)` in data/build.py). Blanked by the build (data/processed/COVERAGE.md, built 2026-10-18): "
+        self.add("- Exact-zero placeholders. The build blanks a 0 in the gain columns (rule `<col> exactly 0 "
+                 "(placeholder)` in data/build.py). Blanked by the build (historical pre-Task-03 COVERAGE.md, "
+                 "built 2026-10-18): "
                  + ", ".join(f"{k} {v}" for k, v in BUILD_BLANKED.items()) + ". The spike evidence was taken on the "
                  "pre-build table (US open gains: 138 at 0.00%, against 34 in (0, 1] and 10 in [-1, 0)). Subscription "
                  "zeros are not in that rule, so this module sets them to missing. Counted from this run's input, "
@@ -371,10 +367,6 @@ class _Analysis:
         self.add(f"- SME category subscription: QIB is present for {_pct(self.facts['sme_qib_2023'])} of 2023 SME listings "
                  f"and {_pct(self.facts['sme_qib_late'])} of 2024-2026 listings. SME category results rest on the "
                  "pre-2024 listings, mostly 2023.")
-        gy = self.facts["gmp_years"]
-        span = f"{gy[0]}-{gy[1]}" if gy else "n/a"
-        self.add(f"- GMP: {self.facts['gmp_n']} India rows with a reading, listed {span}. One untimed grey-market reading "
-                 "per IPO (no open-day timestamp), taken before listing. None for US, HK or OTHER.")
         self.add("- Market context (`idx_*`, `vix_level`) exists only for IN_MAIN and IN_SME. US, HK and OTHER have no "
                  "open date, so as-of context cannot be computed. VIX context ends with the "
                  f"{self.facts['vix_last_year']} listings.")
@@ -382,12 +374,9 @@ class _Analysis:
                  "field at all.")
         self.add("- US open gains are missing for the 2024-2026 listings (close targets only), so the US open-gain rows "
                  "stop in 2023.")
-        self.add("- Cross-check with docs/MODEL_REPORT.md, generated before the build blanked the placeholders (data hash "
-                 "07cf78bd). Its open-gain counts (IN_MAIN 658, IN_SME 1746, US 1231, HK 323) equal the counts here plus "
-                 "50, 161, 138 and 40 placeholders. Its IN_MAIN QIB count (863) equals the count here plus 15 subscription "
-                 "zeros the build does not blank, and its GMP counts (165, 252) equal the counts here plus 9 and 41 "
-                 "placeholders. Its row counts therefore include the placeholders. The model report needs re-running on "
-                 "the post-build table (not done here).")
+        self.add("- Historical cross-check with docs/MODEL_REPORT.md (generated before the build blanked placeholders, "
+                 "data hash 07cf78bd): its open-gain counts (IN_MAIN 658, IN_SME 1746, US 1231, HK 323) and its "
+                 "IN_MAIN QIB count (863) include those placeholders and subscription zeros.")
         self.add("- Intervals treat IPOs as independent. IPOs listing on the same day share market conditions, so the "
                  "intervals are somewhat too narrow.\n")
 
@@ -550,115 +539,9 @@ class _Analysis:
             self.table(["group", "n open", "open median", "open above issue", "n close", "close median",
                         "close above issue"], rows)
 
-    # -- 4 GMP --
-    def section_gmp(self) -> None:
-        self.head("4. GMP")
-        self.add("GMP is an unofficial grey-market percentage of the issue price, one untimed reading per IPO. The error is "
-                 "GMP minus the open gain, so a positive bias means GMP was too high on average. 'MAE constant' is the "
-                 "error of predicting the segment's median open gain (in-sample, all the segment's rows): the bar GMP has "
-                 "to clear.\n")
-        rows = []
-        for label, segs in (("IN_MAIN", ["IN_MAIN"]), ("IN_SME", ["IN_SME"]), ("India pooled", list(INDIA))):
-            g = self.df[self.df["market"].isin(segs)]
-            base = g[g["gmp"].notna() & g[OPEN].notna()]
-            seg_open = g[OPEN].dropna().to_numpy(float)
-            if len(base) < MIN_N or len(seg_open) < MIN_N:
-                rows.append([label, len(base), "n<20", "n<20", "n<20", "n<20", "not tested"])
-                continue
-            err = base["gmp"].to_numpy(float) - base[OPEN].to_numpy(float)
-            mae = float(np.abs(err).mean())
-            const = float(np.abs(base[OPEN].to_numpy(float) - np.median(seg_open)).mean())
-            _, res = self.rho(label, base, "gmp", OPEN)
-            rows.append([label, len(base), _f(mae), _f(const), _f(err.mean(), 1, True), _ci(res), _grade(res)])
-            self.facts.setdefault("gmp", {})[label] = {"n": len(base), "mae": mae, "const": const,
-                                                       "bias": float(err.mean()), "res": res}
-        self.table(["segment", "n", "MAE GMP (pp)", "MAE constant (pp)", "bias: mean error (pp)",
-                    "rho GMP vs open [95% CI]", "reading"], rows)
-        self.add("**Bucket table, India pooled.** Descriptive. Cells with fewer than 20 rows print 'n<20'.\n")
-        ind = self.df[self.df["market"].isin(INDIA)]
-        labels = ["below 0", "0 to 10", "10 to 30", "30 to 60", "60 to 100", "100 and above"]
-        cut = pd.cut(ind["gmp"], bins=[-np.inf, 0, 10, 30, 60, 100, np.inf], labels=labels, right=False)
-        brows = []
-        for lab in labels:
-            s = ind[cut == lab]
-            yo = s[OPEN].dropna().to_numpy(float)
-            err = (s["gmp"] - s[OPEN]).dropna().to_numpy(float)
-            brows.append([lab, len(yo), *_pair(yo), len(err), _f(np.median(err), 1, True) if len(err) >= MIN_N else "n<20"])
-        self.table(["GMP %", "n open", "open median", "open above issue", "n", "median error (pp)"], brows)
-        self.add("**By listing year.** GMP readings exist only for 2020-2024 listings.\n")
-        yrows = []
-        for y in GMP_YEARS:
-            row: list[object] = [y]
-            for m in INDIA:
-                g = self.mk(m)
-                g = g[(g["year"] == y) & g["gmp"].notna() & g[OPEN].notna()]
-                if len(g) < MIN_N:
-                    row += [len(g), "n<20", "n<20"]
-                    continue
-                err = g["gmp"].to_numpy(float) - g[OPEN].to_numpy(float)
-                _, res = self.rho(f"{m}-{y}", g, "gmp", OPEN)
-                row += [len(g), _f(np.abs(err).mean()), _ci(res)]
-            yrows.append(row)
-        self.table(["year", "IN_MAIN n", "MAE (pp)", "rho [95% CI]", "IN_SME n", "MAE (pp)", "rho [95% CI]"], yrows)
-        self.add("**Largest misses, India.** The ten IPOs with the biggest absolute open-gain error.\n")
-        base = ind[ind["gmp"].notna() & ind[OPEN].notna()].copy()
-        base["err"] = base["gmp"] - base[OPEN]
-        order = np.argsort(-np.abs(base["err"].to_numpy(float)), kind="stable")[:10]
-        trows = []
-        for _, r in base.iloc[order].iterrows():
-            listed = pd.Timestamp(r["listing_date"]).date() if pd.notna(r["listing_date"]) else "n/a"
-            trows.append([str(r["company"])[:34], listed, r["market"], _f(r["gmp"], 1, True), _f(r[OPEN], 1, True),
-                          _f(r["err"], 1, True)])
-        self.table(["company", "listed", "segment", "GMP %", "open gain %", "error (pp)"], trows)
-        self.section_gmp_nested()
-
-    def section_gmp_nested(self) -> None:
-        self.sub("4.1 GMP against subscription (nested)")
-        self.add("The same rows for every model in a row: a GMP reading and the total subscription multiple. R-squared is "
-                 "the share of the variance in the gain that a model explains. 'Adding' is the change in R-squared from "
-                 "adding one variable to the other, with a 95% bootstrap interval over IPOs.\n")
-        rows = []
-        self.facts["nested"] = {}
-        for label, segs in (("IN_MAIN", ["IN_MAIN"]), ("IN_SME", ["IN_SME"]), ("India pooled", list(INDIA))):
-            g = self.df[self.df["market"].isin(segs)]
-            for outcome, oname in ((OPEN, "open"), (CLOSE, "close")):
-                cc = g[[outcome, "gmp", "ln_total"]].dropna()
-                n = len(cc)
-                if n < MIN_N:
-                    rows.append([label, oname, n, "n<20", "n<20", "n<20", "n<20", "n<20"])
-                    continue
-                y = cc[outcome].to_numpy(float)
-                gm = cc["gmp"].to_numpy(float)
-                lt = cc["ln_total"].to_numpy(float)
-                one = np.ones(n)
-                r_g = _r2(y, np.column_stack([one, gm]))
-                r_t = _r2(y, np.column_stack([one, lt]))
-                r_b = _r2(y, np.column_stack([one, gm, lt]))
-                add_total, add_gmp = [], []
-                for _ in range(BOOT):
-                    i = self.rng.integers(0, n, n)
-                    yi, gi, li = y[i], gm[i], lt[i]
-                    both = _r2(yi, np.column_stack([one, gi, li]))
-                    add_total.append(both - _r2(yi, np.column_stack([one, gi])))
-                    add_gmp.append(both - _r2(yi, np.column_stack([one, li])))
-                ci_t = np.nanquantile(add_total, [0.025, 0.975])
-                ci_g = np.nanquantile(add_gmp, [0.025, 0.975])
-                for lo, hi in (ci_t, ci_g):
-                    self.n_ci += 1
-                    self.n_excl += int(lo > 0 or hi < 0)
-                rows.append([label, oname, n, _f(r_g, 3), _f(r_t, 3), _f(r_b, 3),
-                             f"{r_b - r_t:+.3f} [{ci_g[0]:+.3f}, {ci_g[1]:+.3f}]",
-                             f"{r_b - r_g:+.3f} [{ci_t[0]:+.3f}, {ci_t[1]:+.3f}]"])
-                self.facts["nested"][(label, oname)] = {
-                    "n": n, "r_g": r_g, "r_t": r_t, "r_b": r_b,
-                    "add_gmp": (r_b - r_t, float(ci_g[0]), float(ci_g[1])),
-                    "add_total": (r_b - r_g, float(ci_t[0]), float(ci_t[1]))}
-        self.table(["segment", "outcome", "n", "R2 GMP only", "R2 total only", "R2 both", "adding GMP to total",
-                    "adding total to GMP"], rows)
-
-    # -- 5 market conditions --
+    # -- 4 market conditions --
     def section_market(self) -> None:
-        self.head("5. Market conditions")
+        self.head("4. Market conditions")
         self.add("Index context is measured as of the day before the open: the benchmark's trailing 5- and 20-day returns "
                  "in percent, and the India VIX close. The table has it for India only (NIFTY 50 and India VIX). US, HK "
                  "and OTHER have no open date, so they have no context.\n")
@@ -686,9 +569,9 @@ class _Analysis:
             self.add(f"**{m} by India VIX**\n")
             self.table(["bucket", *BUCKET_HEAD[1:]], _bucket_rows(g, vix_cut, vix_labels))
 
-    # -- 6 issue characteristics --
+    # -- 5 issue characteristics --
     def section_issue(self) -> None:
-        self.head("6. Issue characteristics")
+        self.head("5. Issue characteristics")
         self.add("Issue size is in millions of the listing currency (INR m for India, USD m for US, HKD m for HK). Bucket "
                  "edges are quartiles of each market's own distribution, so the edges are printed.\n")
         rows = []
@@ -726,9 +609,9 @@ class _Analysis:
             self.add(f"**{m} by fresh-issue share**\n")
             self.table(["fresh share", *BUCKET_HEAD[1:]], _bucket_rows(g, fresh_cut, fresh_labels))
 
-    # -- 7 cross-market --
+    # -- 6 cross-market --
     def section_cross(self) -> None:
-        self.head("7. Cross-market comparison")
+        self.head("6. Cross-market comparison")
         self.add("Does 'higher subscription, higher gain' hold outside India? India is compared on its total and its "
                  "retail multiple. HK has only the public-offer multiple, compared here with India's retail multiple. The "
                  "medians are for the lowest multiple (under 3x) and the highest (10x and above).\n")
@@ -752,9 +635,9 @@ class _Analysis:
                  "delisted names (docs/data_sources/global.md). The US has no subscription data, so the pattern cannot be "
                  "tested there; section 2 gives its gains only.\n")
 
-    # -- 8 practical --
+    # -- 7 practical --
     def section_practical(self) -> None:
-        self.head("8. Practical reading for the live tool")
+        self.head("7. Practical reading for the live tool")
         self.add("Each row is one signal read at the close of the issue, with what followed historically. Rules are "
                  "descriptive and one signal at a time: nothing combines signals or forecasts a specific IPO. The interval "
                  "is a 95% bootstrap interval for the share above issue.\n")
@@ -767,10 +650,6 @@ class _Analysis:
                       (m, "total subscription 10x and above", g[t >= 10]),
                       (m, "retail >= 3x and QIB < 1x (flag)", g[(g["sub_retail"] >= 3) & (g["sub_qib"] < 1)]),
                       (m, "India VIX 20 or higher", g[g["vix_level"] >= 20])]
-        india = self.df[self.df["market"].isin(INDIA)]
-        cases += [("India", "GMP below 0%", india[india["gmp"] < 0]),
-                  ("India", "GMP 0% to 30%", india[(india["gmp"] >= 0) & (india["gmp"] < 30)]),
-                  ("India", "GMP 30% and above", india[india["gmp"] >= 30])]
         rows = []
         for seg, label, s in cases:
             yc = s[CLOSE].dropna().to_numpy(float)
@@ -786,11 +665,8 @@ class _Analysis:
         self.table(["if at close you see", "segment", "n close", "close above issue [95% CI]",
                     "close median (p25 to p75)", "open median", "reading"], rows)
         self.sub("What the data cannot support")
-        gy = self.facts["gmp_years"]
         gaps = self.facts["us_gap_years"]
         self.add("\n".join([
-            f"- GMP: no reading after {gy[1] if gy else 'n/a'}. Nothing can be checked for 2025-2026 listings, and GMP is "
-            "untimed, so it cannot be matched to the open at any time of day.",
             f"- US: no listings in {', '.join(str(y) for y in gaps) if gaps else 'the gap years (none)'} in this table, so "
             "the US pattern is unknown for those years.",
             "- No live US or HK source exists in the tool (`src/ipo_radar/live` covers India only). None of the rules "
@@ -828,7 +704,6 @@ class _Analysis:
         self.section_data()
         self.section_outcomes()
         self.section_subscription()
-        self.section_gmp()
         self.section_market()
         self.section_issue()
         self.section_cross()
@@ -868,8 +743,6 @@ class _Analysis:
         div = f.get("div", {})
         emp_n, emp_r = f.get("emp", (0, None))
         late_n, late_r = f.get("emp_late", (0, None))
-        gm = f.get("gmp", {}).get("India pooled")
-        nest = f.get("nested", {}).get(("India pooled", "open"))
         mkt, chars, cross = f.get("mkt", {}), f.get("chars", {}), f.get("cross", {})
         hk = f.get("hk_retail", (0, None))
         india_retail = cross.get(("IN_MAIN", "sub_retail"))
@@ -878,18 +751,7 @@ class _Analysis:
             hk_vs = "the same sign as India retail" if same else "the opposite sign to India retail"
         else:
             hk_vs = "no India comparison available"
-        gmp_line = (f"GMP (India pooled, open, n {gm['n']}): MAE {gm['mae']:.1f} pp against {gm['const']:.1f} pp for "
-                    f"predicting the segment median; mean error (GMP minus open) {gm['bias']:+.1f} pp; rho {_ci(gm['res'])}, "
-                    f"{_grade(gm['res'])}.") if gm else "GMP (India, open): n<20, not tested."
-        if nest:
-            nest_line = (f"GMP against subscription (India pooled, open, n {nest['n']}): R2 {nest['r_g']:.2f} from GMP, "
-                         f"{nest['r_t']:.2f} from total, {nest['r_b']:.2f} from both. Adding GMP to total adds "
-                         f"{nest['add_gmp'][0]:+.2f} [{nest['add_gmp'][1]:+.2f}, {nest['add_gmp'][2]:+.2f}]; adding total "
-                         f"to GMP adds {nest['add_total'][0]:+.2f} [{nest['add_total'][1]:+.2f}, {nest['add_total'][2]:+.2f}].")
-        else:
-            nest_line = "GMP against subscription: n<20, not tested."
         us_px, hk_px = f["us_px"], f["hk_px"]
-        gy = f["gmp_years"]
         return [
             f"- Listing day, median open gain: IN_MAIN {med(dist_o, 'IN_MAIN')}, IN_SME {med(dist_o, 'IN_SME')}, US "
             f"{med(dist_o, 'US')}, HK {med(dist_o, 'HK')}. Above issue at the open: IN_MAIN {above(dist_o, 'IN_MAIN')}, "
@@ -907,8 +769,6 @@ class _Analysis:
                f"(n {f['emp_held'][0]}), so the raw correlation mostly tracks total subscription"
                if f.get("emp_held") else "employee coefficient is not tested")
             + f". Shareholder quota: n<20 for {f.get('shareholder_n', 0)} IPOs, not testable.",
-            "- " + gmp_line,
-            "- " + nest_line,
             "- Market conditions (close): NIFTY 20-day return rho "
             f"{_ci(mkt.get(('IN_MAIN', 'idx_ret_20d')))} in IN_MAIN ({_grade(mkt.get(('IN_MAIN', 'idx_ret_20d')))}) and "
             f"{_ci(mkt.get(('IN_SME', 'idx_ret_20d')))} in IN_SME ({_grade(mkt.get(('IN_SME', 'idx_ret_20d')))}); India VIX rho "
@@ -920,10 +780,9 @@ class _Analysis:
             f"{_ci(chars.get(('issue_size_m', 'US')))} in US ({_grade(chars.get(('issue_size_m', 'US')))}).",
             f"- Cross-market: HK public-offer multiple rho {_ci(hk[1])} (n {hk[0]}, {_grade(hk[1])}), {hk_vs}. The US has no "
             f"subscription field. Biggest caveats: survivorship (joined rows {us_px[0]} US, {hk_px[0]} HK), "
-            f"placeholders blanked by the build (open {BUILD_BLANKED['open']}, close {BUILD_BLANKED['close']}, GMP "
-            f"{BUILD_BLANKED['gmp_pct_last']}) and {f['sub_zero_total']} subscription zeros set to missing here, SME "
-            "category data mostly pre-2024, GMP untimed and ending "
-            f"{gy[1] if gy else 'n/a'}, and {self.n_ci} intervals with no multiplicity correction.",
+            f"placeholders blanked by the build (open {BUILD_BLANKED['open']}, close {BUILD_BLANKED['close']}) and "
+            f"{f['sub_zero_total']} subscription zeros set to missing here, SME category data mostly pre-2024, "
+            f"and {self.n_ci} intervals with no multiplicity correction.",
         ]
 
     def render(self, digest: str, counts: dict[str, int]) -> str:
@@ -943,12 +802,12 @@ class _Analysis:
             "",
             "## Question and method",
             "",
-            "Question: which of GMP, subscription (QIB, HNI with sNII and bNII, retail, employee, shareholder, total), "
+            "Question: which of subscription (QIB, HNI with sNII and bNII, retail, employee, shareholder, total), "
             "issue size, offer-for-sale share, market conditions, segment and market relate to the listing-day gain and "
             "loss, and how reliably?",
             "",
             "- Gains are percent of the issue price on the first trading day (open and close).",
-            "- NaN is missing and is never filled. Exact zeros are missing codes: the build blanks gain and GMP placeholders, "
+            "- NaN is missing and is never filled. Exact zeros are missing codes: the build blanks gain placeholders, "
             "and this module sets subscription zeros to missing (section 1).",
             f"- Intervals: 95% percentile bootstraps over IPOs, {BOOT} resamples, seed {SEED}. Rank correlations are "
             "Spearman. Regressions are OLS with HC3 standard errors and normal 95% intervals.",

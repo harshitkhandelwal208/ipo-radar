@@ -17,7 +17,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -26,7 +28,33 @@ from ipo_radar.live import _http
 from ipo_radar.live._http import HTTPStatusError
 from ipo_radar.live._util import parse_date, parse_price_band
 from ipo_radar.live.keys import company_key
+from ipo_radar.redact import redact_diagnostic
 from ipo_radar.schema import LiveIPO, Sourced
+
+_tls = threading.local()
+
+
+def _reset_stats() -> dict[str, object]:
+    stats: dict[str, object] = {"parser_failures": 0, "skipped_details": 0, "row_count": 0, "errors": []}
+    _tls.stats = stats
+    return stats
+
+
+def _record_parser_failure(reason: str) -> None:
+    stats = getattr(_tls, "stats", None)
+    if isinstance(stats, dict):
+        stats["parser_failures"] = int(stats.get("parser_failures", 0)) + 1
+        errors = stats.get("errors")
+        if isinstance(errors, list) and len(errors) < 10:
+            errors.append(redact_diagnostic(reason))
+
+
+def last_fetch_stats() -> dict[str, object]:
+    """Return telemetry from the latest nse.fetch() call on this thread."""
+    stats = getattr(_tls, "stats", None)
+    if not isinstance(stats, dict):
+        return {"parser_failures": 0, "skipped_details": 0, "row_count": 0, "errors": []}
+    return dict(stats)
 
 SOURCE = "nse"
 BASE = "https://www.nseindia.com"
@@ -64,19 +92,25 @@ def _classify(sr: str | None, category: str) -> str | None:
     return None
 
 
-IST = timezone(timedelta(hours=5, minutes=30))  # NSE's own clock; its updateTime carries no zone
+IST = ZoneInfo("Asia/Kolkata")  # NSE's own clock; its updateTime carries no zone
 _UPDATED = re.compile(r"(\d{1,2}-[A-Za-z]{3}-\d{4})\s+(\d{1,2}:\d{2}:\d{2})")
 
 
-def _sampled_at(update: object, fallback: datetime) -> datetime:
-    """When NSE sampled the bids: its updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs'), else the fetch time."""
+def _parse_update_time(update: object) -> datetime | None:
+    """Parse NSE updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs') as Asia/Kolkata (IST), or None if absent/invalid."""
     m = _UPDATED.search(update) if isinstance(update, str) else None
     if m:
         try:
             return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
         except ValueError:
             pass
-    return fallback
+    return None
+
+
+def _sampled_at(update: object, fallback: datetime) -> datetime:
+    """When NSE sampled the bids: its updateTime ('Updated as on 15-Oct-2026 10:48:40 hrs'), else the fetch time."""
+    parsed = _parse_update_time(update)
+    return parsed if parsed is not None else fallback
 
 
 def _times(raw: object, where: str) -> float | None:
@@ -97,7 +131,12 @@ def parse_bid_details(payload: object, symbol: str, fetched_at: datetime) -> dic
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise SourceError(f"nse: bid-details for {symbol} has no 'data' list (layout changed?)")
     update = payload.get("updateTime")
-    sampled = _sampled_at(update, fetched_at)
+    source_ts = _parse_update_time(update)
+    if isinstance(update, str) and update.strip() not in ("", "-") and source_ts is None:
+        raise SourceError(f"nse: unreadable updateTime for {symbol}: {update!r} (layout changed?)")
+    if update is not None and not isinstance(update, str):
+        raise SourceError(f"nse: unreadable updateTime for {symbol}: {update!r} (layout changed?)")
+    sampled = source_ts if source_ts is not None else fetched_at
     out: dict[str, Sourced] = {}
     for row in payload["data"]:
         if not isinstance(row, dict):
@@ -110,7 +149,9 @@ def parse_bid_details(payload: object, symbol: str, fetched_at: datetime) -> dic
             continue
         value = _times(row.get("noOfTime"), f"bid-details {symbol}/{category}")
         if value is not None:
-            out[key] = Sourced(value, SOURCE, sampled, note=f"{category}; {update}")
+            out[key] = Sourced(
+                value, SOURCE, sampled, note=f"{category}; {update}", source_timestamp=source_ts, unit="x"
+            )
     return out
 
 
@@ -137,12 +178,14 @@ def _issue_row(row: dict) -> LiveIPO:
     name = _name(row)
     series = str(row.get("series") or row.get("securityType") or "")  # past issues use securityType
     market = _series_market(series)
+    symbol = str(row.get("symbol") or "")
     # past issues carry the band in priceRange and a single price in issuePrice; current ones only issuePrice
     low, high = parse_price_band(row.get("priceRange") or row.get("issuePrice"))
     # past issues state the final price in issuePrice ('82'); a current band like 'Rs.665 to Rs.700' is not one
     final = _final_price(row.get("issuePrice")) if "priceRange" in row else None
     ipo = LiveIPO(
-        ipo_id=company_key(name), market=market, company=name, symbol=str(row.get("symbol") or ""), issue_price=final,
+        ipo_id=company_key(name), market=market, company=name, symbol=symbol, exchange="NSE",
+        exchange_id=symbol, issue_price=final,
         open_date=parse_date(row.get("issueStartDate") or row.get("ipoStartDate")),
         close_date=parse_date(row.get("issueEndDate") or row.get("ipoEndDate")),
         price_low=low, price_high=high, sources=[SOURCE],
@@ -157,13 +200,19 @@ def _fetch_bids(client: httpx.Client, ipo: LiveIPO, fetched_at: datetime) -> Non
     try:
         body = _http.get(client, url, SOURCE, headers=_api_headers())
     except SourceError as exc:
-        ipo.warnings.append(f"nse category split unavailable: {exc}")
+        msg = f"nse category split unavailable: {exc}"
+        ipo.warnings.append(msg)
+        stats = getattr(_tls, "stats", None)
+        if isinstance(stats, dict):
+            stats["skipped_details"] = int(stats.get("skipped_details", 0)) + 1
         return
     try:
         payload = json.loads(body)
         ipo.sub.update(parse_bid_details(payload, ipo.symbol, fetched_at))
     except (ValueError, SourceError) as exc:
-        ipo.warnings.append(f"nse category split unreadable: {exc}")
+        msg = f"nse category split unreadable: {exc}"
+        ipo.warnings.append(msg)
+        _record_parser_failure(msg)
     _http.save_raw(SOURCE, f"bid-{_safe(ipo.symbol)}.json", body)
 
 
@@ -192,6 +241,7 @@ def _api_json(client: httpx.Client, path: str, *, retry_cookies: bool = True) ->
     try:
         return json.loads(body)
     except ValueError as exc:
+        _record_parser_failure(f"nse: {path} invalid JSON")
         raise SourceError(f"nse: {path} did not return JSON (blocked or changed?)") from exc
 
 
@@ -209,17 +259,24 @@ def _parse_current(payload: object) -> dict[str, list[dict]]:
 
 def fetch(client: httpx.Client | None = None, today: date | None = None) -> list[LiveIPO]:
     """Current, upcoming and recently listed NSE issues. Raises SourceError only if the feed itself fails."""
+    stats = _reset_stats()
     owns = client is None
     client = client or _http.make_client()
     try:
-        return _fetch(client, today or date.today())
+        rows = _fetch(client, today or date.today())
+        stats["row_count"] = len(rows)
+        return rows
+    except SourceError as exc:
+        if "layout changed" in str(exc) or "did not return JSON" in str(exc) or "non-numeric" in str(exc) or "implausible" in str(exc):
+            _record_parser_failure(str(exc))
+        raise
     finally:
         if owns:
             client.close()
 
 
 def _fetch(client: httpx.Client, today: date) -> list[LiveIPO]:
-    fetched_at = datetime.now().astimezone()
+    fetched_at = datetime.now(IST)
     _warm(client)
     current_raw = _api_json(client, CURRENT)
     _http.save_raw(SOURCE, "ipo-current-issue.json", json.dumps(current_raw).encode())
@@ -233,7 +290,7 @@ def _fetch(client: httpx.Client, today: date) -> list[LiveIPO]:
         ipo = _issue_row(summary)
         total = _times(summary.get("noOfTime"), symbol)
         if total is not None:
-            ipo.sub["sub_total"] = Sourced(total, SOURCE, fetched_at)
+            ipo.sub["sub_total"] = Sourced(total, SOURCE, fetched_at, unit="x")
         out[symbol] = ipo
     for symbol in list(out):
         _fetch_bids(client, out[symbol], fetched_at)

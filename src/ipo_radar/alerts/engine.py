@@ -3,7 +3,7 @@
 Pure given its inputs: the only read from `state` is "was this key already sent" and "what was the last
 snapshot", so the same inputs always give the same alerts. Sending and marking are the daemon's job.
 
-Missing data never alerts: a None GMP or subscription is skipped, and a missing previous snapshot means the
+Missing data never alerts: a None subscription is skipped, and a missing previous snapshot means the
 first observation is stored without any change alerts.
 """
 from __future__ import annotations
@@ -21,13 +21,11 @@ from ipo_radar.schema import LiveIPO, Prediction, Sourced
 IST = ZoneInfo("Asia/Kolkata")
 
 P_SOON, P_OPEN, P_CLOSE, P_FLIP, P_MILESTONE, P_LISTING, P_STALE = 2, 3, 4, 4, 3, 4, 2
-P_GMP_MOVE, P_ALLOT = 3, 3
+P_ALLOT = 3
 
 DEFAULT_THRESHOLDS: dict[str, Any] = {
     "open_soon_days": 2,
     "milestones": [1, 5, 10, 25, 50, 100],
-    "gmp_move_min_inr": 10.0,       # a move must be at least max(this, gmp_move_min_pct of previous GMP)
-    "gmp_move_min_pct": 20.0,
     "quiet_hours": "23:00-07:00",   # IST; empty string disables quiet hours
 }
 # subscription keys tracked for milestones, with the names shown to the user
@@ -57,7 +55,6 @@ def snapshot_of(ipo: LiveIPO) -> dict[str, Any]:
     """What the next run compares against. Only numbers and the status string, so it serialises cleanly."""
     return {
         "status": ipo.status,
-        "gmp": _num(ipo.gmp["gmp"].value) if "gmp" in ipo.gmp else None,
         "sub": {k: _num(ipo.sub[k].value) for k in SUB_LABELS if k in ipo.sub},
     }
 
@@ -104,15 +101,10 @@ def _sub_parts(ipo: LiveIPO, keys: list[str]) -> list[str]:
     return parts
 
 
-def _gmp_now(ipo: LiveIPO) -> float | None:
-    s = ipo.gmp.get("gmp")
-    return _num(s.value) if s is not None else None
-
-
 def _footer(ipo: LiveIPO, now: datetime) -> str:
     """Line 3 on the phone: where the newest number came from, and how old it is in minutes."""
     newest: Sourced | None = None
-    for s in [*ipo.sub.values(), *ipo.gmp.values()]:
+    for s in ipo.sub.values():
         if s.fetched_at is not None and (newest is None or _aware(s.fetched_at) > _aware(newest.fetched_at)):
             newest = s
     source = (newest.source if newest and newest.source else ", ".join(ipo.sources)) or "live feed"
@@ -173,9 +165,6 @@ def _schedule_rules(ipo: LiveIPO, pred: Prediction | None, today: date, now: dat
 
     if ipo.close_date == today:
         parts = _sub_parts(ipo, list(SUB_LABELS))
-        gmp = _gmp_now(ipo)
-        if gmp is not None:
-            parts.append(f"GMP {_money(gmp, ipo.market, sign=True)}")
         out.append(_Cand(Alert(f"{rid}:closes-today:{ipo.close_date}", f"Last chance: {name} closes today",
                                _lines(" · ".join(parts) or None, footer), P_CLOSE, ["hourglass"]),
                          quiet_exempt=True))
@@ -219,28 +208,6 @@ def _listed_open_rule(ipo: LiveIPO, pred: Prediction | None, today: date, now: d
     alert = Alert(f"{ipo.ipo_id}:listed-open:{ipo.listing_date}", f"{ipo.company} opened {gain:+.1f}%",
                   _lines(*body), P_LISTING, ["rocket"])
     return [_Cand(alert)]
-
-
-def _gmp_rules(ipo: LiveIPO, prev: dict[str, Any] | None, now: datetime, th: dict[str, Any]) -> list[_Cand]:
-    cur = _gmp_now(ipo)
-    prev_v = prev.get("gmp") if prev else None
-    if cur is None or prev_v is None:
-        return []
-    footer = _footer(ipo, now)
-    transition = f"{prev_v:.0f}>{cur:.0f}"
-    if (prev_v > 0 and cur < 0) or (prev_v < 0 and cur > 0):
-        word = "turned negative" if cur < 0 else "turned positive"
-        return [_Cand(Alert(f"{ipo.ipo_id}:gmp-flip:{transition}", f"{ipo.company} GMP {word}",
-                            _lines(f"GMP {_money(prev_v, ipo.market, sign=True)} to "
-                                   f"{_money(cur, ipo.market, sign=True)}", footer),
-                            P_FLIP, ["money_with_wings"]))]
-    needed = max(th["gmp_move_min_inr"], th["gmp_move_min_pct"] / 100 * abs(prev_v))
-    if abs(cur - prev_v) >= needed:
-        return [_Cand(Alert(f"{ipo.ipo_id}:gmp-move:{transition}", f"{ipo.company} GMP moved",
-                            _lines(f"GMP {_money(prev_v, ipo.market, sign=True)} to "
-                                   f"{_money(cur, ipo.market, sign=True)}", footer),
-                            P_GMP_MOVE, ["money_with_wings"]))]
-    return []
 
 
 def _milestone_rules(ipo: LiveIPO, prev: dict[str, Any] | None, now: datetime, th: dict[str, Any]) -> list[_Cand]:
@@ -317,7 +284,6 @@ def evaluate(
         prev = state.last_snapshot(ipo.ipo_id)
         cands += _schedule_rules(ipo, pred, today, now_ist, th)
         cands += _listed_open_rule(ipo, pred, today, now_ist)
-        cands += _gmp_rules(ipo, prev, now_ist, th)
         cands += _milestone_rules(ipo, prev, now_ist, th)
     cands += _stale_rules(live, now_ist, today)
 

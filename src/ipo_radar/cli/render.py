@@ -49,7 +49,6 @@ class HistoryRow:
     market: str
     size_cr: float | None
     sub_total: float | None
-    gmp_pct: float | None
     open_gain: float | None
     close_gain: float | None
 
@@ -97,16 +96,6 @@ def _price_band(low: float | None, high: float | None) -> str:
     return fmt.rupees(low if low is not None else high)
 
 
-def _gmp_cell(a: Analysis) -> Text:
-    if a.gmp.median is None:
-        return Text(fmt.DASH, style=DIM)
-    style = GOOD if a.gmp.median > 0 else BAD if a.gmp.median < 0 else ""
-    text = fmt.rupees(a.gmp.median, sign=True)
-    if a.gmp.pct_of_top is not None:
-        text += f" ({a.gmp.pct_of_top:+.0f}%)"
-    return Text(text, style=style)
-
-
 def _flag_cell(a: Analysis) -> Text:
     warn = sum(1 for f in a.flags if f.level == "warn")
     return Text(f"{warn} !", style=WARN) if warn else Text("")
@@ -137,7 +126,6 @@ def dashboard(rows: list[Analysis], *, ui: Ui, width: int, model_message: str | 
     if wide:
         t.add_column("Band", no_wrap=True, justify="right")
     t.add_column("Subscribed", no_wrap=True, justify="right")
-    t.add_column("GMP", no_wrap=True, justify="right")
     if show_model:
         t.add_column("Model P50 (P10 to P90)" if wide else "Model P50", no_wrap=True, justify="right")
     t.add_column("Flags", no_wrap=True, justify="right")
@@ -150,7 +138,6 @@ def dashboard(rows: list[Analysis], *, ui: Ui, width: int, model_message: str | 
         if wide:
             cells.append(Text(_price_band(a.issue.price_low, a.issue.price_high)))
         cells.append(_sub_cell(a.sub("sub_total"), ui, show_bar))
-        cells.append(_gmp_cell(a))
         if show_model:
             cells.append(_model_cell(a.model, wide))
         cells.append(_flag_cell(a))
@@ -168,8 +155,7 @@ def dashboard(rows: list[Analysis], *, ui: Ui, width: int, model_message: str | 
     return Group(*parts)
 
 
-NO_SKILL_FOOTER = ("~ no demonstrated skill over the historical median at this stage (see docs/MODEL_REPORT.md); "
-                   "the grey-market premium is often the better guide")
+NO_SKILL_FOOTER = "~ no demonstrated skill over the historical median at this stage (see docs/MODEL_REPORT.md)"
 
 
 MEDIAN_LABEL = "median (model not used here)"
@@ -280,39 +266,10 @@ def _subs(a: Analysis, ui: Ui, width: int, history_note: str | None) -> list[Ren
     return notes
 
 
-def _gmp(a: Analysis, ui: Ui, history_note: str | None) -> list[RenderableType]:
-    g = a.gmp
-    lines: list[RenderableType] = []
-    if not g.readings:
-        lines.append(Text("  no reading from any aggregator: unavailable, or not listed for this IPO", style=DIM))
-    for r in g.readings:
-        pct = fmt.percent(r.value / a.issue.price_high * 100, sign=True) if (
-            r.value is not None and a.issue.price_high) else fmt.DASH
-        line = Text(f"  {r.source:<13}")
-        line.append(f"{fmt.rupees(r.value, sign=True):>9}", style=_sign_style(r.value))
-        line.append(f"  {pct:>6}  {fmt.age_text(r.fetched_at, a.as_of)}", style=DIM)
-        lines.append(line)
-    if g.median is not None:
-        lines.append(_grid([("Median", f"{fmt.rupees(g.median, sign=True)} · "
-                                         f"{fmt.percent(g.pct_of_top, sign=True)} of the top price")]))
-    if g.history is not None:
-        h = g.history
-        lines.append(Text(
-            f"  Past {a.segment} IPOs with GMP {h.bucket} (n={h.n}): listing-open gain median "
-            f"{h.median_gain:+.0f}%, middle 80% between {h.p10:+.0f}% and {h.p90:+.0f}%, "
-            f"{h.share_positive:.0f}% opened above issue."))
-    elif g.history_note and history_note is None:
-        lines.append(Text(f"  {g.history_note}", style=DIM))
-    if g.miss_median is not None:
-        lines.append(Text(f"  Across {g.miss_n} past IPOs, GMP% missed the actual open gain by "
-                          f"{g.miss_median:.0f} points at the median."))
-    return lines
-
-
 def _range_bar(m: ModelView, ui: Ui, width: int) -> Text:
-    """P10..P90 band on one axis, P50 as the marker, the GMP baseline as a second marker, zero as a rule."""
-    low = min(m.p10, m.baseline_gmp_pct if m.baseline_gmp_pct is not None else m.p10, 0.0)
-    high = max(m.p90, m.baseline_gmp_pct if m.baseline_gmp_pct is not None else m.p90, 0.0)
+    """P10..P90 band on one axis, P50 as the marker, zero as a rule."""
+    low = min(m.p10, 0.0)
+    high = max(m.p90, 0.0)
     pad = (high - low) * 0.05 or 1.0
     low, high = low - pad, high + pad
 
@@ -323,8 +280,6 @@ def _range_bar(m: ModelView, ui: Ui, width: int) -> Text:
     for c in range(col(m.p10), col(m.p90) + 1):
         cells[c] = (ui.glyph("━", "="), ACCENT)
     cells[col(0.0)] = (ui.glyph("┆", ":"), DIM)
-    if m.baseline_gmp_pct is not None:
-        cells[col(m.baseline_gmp_pct)] = (ui.glyph("◆", "x"), WARN)
     cells[col(m.p50)] = (ui.glyph("●", "O"), f"bold {ACCENT}")
     line = Text("  ")
     for ch, style in cells:
@@ -337,7 +292,6 @@ def _model(a: Analysis, ui: Ui, width: int, model_message: str | None) -> list[R
     if m is None:
         return [Text(model_message or "no model view for this IPO", style=WARN if model_message else DIM)]
     bar_width = min(44, max(16, width - 34))
-    baseline = fmt.percent(m.baseline_gmp_pct, sign=True) if m.baseline_gmp_pct is not None else fmt.DASH
     lines: list[RenderableType] = []
     if m.used:
         lines += [Text("  listing-open gain (estimate)", style=DIM)]
@@ -352,14 +306,17 @@ def _model(a: Analysis, ui: Ui, width: int, model_message: str | None) -> list[R
         Text(f"  {'' if m.used else 'model, reference only: '}P10 {m.p10:+.0f}%   P50 {m.p50:+.0f}%   "
              f"P90 {m.p90:+.0f}%   P(opens above issue) {fmt.probability_text(m.p_positive)}",
              style="" if m.used else DIM),
-        Text.assemble("  ", ("just trust GMP: ", DIM), (baseline, WARN),
-                      ("   reliable: ", DIM), ("yes" if m.reliable else "no", GOOD if m.reliable else WARN)),
+        Text.assemble("  ", ("reliable: ", DIM), ("yes" if m.reliable else "no", GOOD if m.reliable else WARN)),
     ]
     if m.drivers:
         drivers = ", ".join(f"{name} {value:+.1f}" for name, value in m.drivers[:6])
         lines.append(Text(f"  drivers (pts): {drivers}", style=DIM))
     if m.close_p50 is not None:
         lines.append(Text(f"  close-day gain, median estimate {m.close_p50:+.0f}%", style=DIM))
+    if m.is_reused_estimate:
+        src = m.source_stage or m.as_of
+        req = m.requested_as_of or "requested stage"
+        lines.append(Text(f"  source stage: {src} (reused at {req}; not a newly trained {req} model)", style=DIM))
     for caveat in m.caveats:
         lines.append(Text(f"  caveat: {caveat}", style=DIM))
     return lines
@@ -378,14 +335,17 @@ def show_view(a: Analysis, *, ui: Ui, width: int, model_message: str | None,
     parts += [heading("Subscription", ui), *_subs(a, ui, width, history_note)]
     if history_note:
         parts.append(Text(f"  {history_note}", style=DIM))
-    parts += [heading("GMP (unofficial grey market)", ui), *_gmp(a, ui, history_note)]
+    peers = a.historical_peers
+    parts += [heading("Historical peers (not a forecast)", ui), Text(f"{peers.get('stage')} · {peers.get('count', 0)} matches. {peers.get('criteria', '')}")]
+    parts.append(Text(peers.get("reason") or ""))
+    if peers.get("distribution"):
+        parts.append(Text(f"Listing-open returns: {peers['distribution']}%; negative outcomes {peers['negative_count']} ({peers['negative_pct']:.1f}%)."))
     parts += [heading("Model estimate", ui), *_model(a, ui, width, model_message)]
     parts += [heading("Risk flags", ui), *_flags(a, ui)]
-    notes = [w for w in a.warnings if "GMP sources disagree" not in w]  # GMP conflicts are flagged, not repeated
-    if notes:
-        parts += [heading("Data notes", ui), _bullets([("!", w, WARN) for w in notes])]
+    if a.warnings:
+        parts += [heading("Data notes", ui), _bullets([("!", w, WARN) for w in a.warnings])]
     parts += [heading("Summary (estimate)", ui), Text(a.summary)]
-    parts.append(Text("\nEstimates only, not investment advice. Grey-market figures are unofficial.", style=DIM))
+    parts.append(Text("\nEstimates only, not investment advice.", style=DIM))
     return Group(*parts)
 
 
@@ -453,7 +413,6 @@ def history_table(rows: list[HistoryRow], ui: Ui, width: int) -> RenderableType:
         t.add_column("Market", no_wrap=True)
     t.add_column("Size", no_wrap=True, justify="right")
     t.add_column("Sub", no_wrap=True, justify="right")
-    t.add_column("GMP%", no_wrap=True, justify="right")
     t.add_column("Open", no_wrap=True, justify="right")
     t.add_column("Close", no_wrap=True, justify="right")
     for r in rows:
@@ -463,7 +422,6 @@ def history_table(rows: list[HistoryRow], ui: Ui, width: int) -> RenderableType:
         cells += [
             Text(fmt.crore_text(r.size_cr)),
             _sub_text(r.sub_total),
-            Text(fmt.percent(r.gmp_pct)),
             Text(fmt.percent(r.open_gain, sign=True), style=_sign_style(r.open_gain)),
             Text(fmt.percent(r.close_gain, sign=True), style=_sign_style(r.close_gain)),
         ]

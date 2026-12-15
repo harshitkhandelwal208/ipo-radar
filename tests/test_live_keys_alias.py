@@ -3,7 +3,6 @@ from datetime import date
 
 import pytest
 
-from ipo_radar.live.gmp import _clean_name
 from ipo_radar.live.keys import company_key, same_company
 
 pytestmark = pytest.mark.usefixtures("live_isolation")
@@ -11,12 +10,12 @@ D15, D20, D21 = date(2026, 10, 15), date(2026, 10, 20), date(2026, 10, 21)
 
 
 @pytest.mark.parametrize("a, b, kwargs", [
-    # 'Sahajanand Medical' (ipowatch, ipocentral) vs 'Sahajanand Medical Technologies' (investorgain, ipopremium)
+    # 'Sahajanand Medical' vs 'Sahajanand Medical Technologies'
     ("sahajanand medical", "sahajanand medical technologies",
      dict(open_a=D15, open_b=D15, market_b="IN_MAIN")),
-    # 'Zetwerk' (investorgain, ipowatch, ipocentral) vs 'Zetwerk Manufacturing Businesses' (NSE)
+    # 'Zetwerk' vs 'Zetwerk Manufacturing Businesses' (NSE)
     ("zetwerk", "zetwerk manufacturing businesses", dict(open_a=D15, open_b=D15, market_a="IN_MAIN", market_b="IN_MAIN")),
-    # 'Zetwerk Manufacturing' (ipopremium) vs NSE's full name
+    # 'Zetwerk Manufacturing' vs NSE's full name
     ("zetwerk manufacturing", "zetwerk manufacturing businesses", dict(open_a=D15, open_b=D15)),
     # Chittorgarh's 'Businesses' vs 'Business' spelling
     ("zetwerk manufacturing business", "zetwerk manufacturing businesses", dict(open_a=D15, open_b=D15)),
@@ -49,9 +48,9 @@ def test_empty_keys_never_join():
 
 
 def test_real_display_names_reduce_to_keys_that_the_rule_joins():
-    # keys produced by company_key from the names the sites actually print
+    # keys produced by company_key from the names sites print
     nse_name = company_key("Zetwerk Manufacturing Businesses Limited")
-    investorgain_name = company_key("Zetwerk")
-    ipopremium_name = company_key(_clean_name("Zetwerk Manufacturing Ltd. (Mainboard)"))  # as gmp keys it
-    assert same_company(investorgain_name, nse_name, open_a=D15, open_b=D15, market_a="IN_MAIN", market_b="IN_MAIN")
-    assert same_company(ipopremium_name, nse_name, open_a=D15, open_b=D15)
+    short_name = company_key("Zetwerk")
+    alias_name = company_key("Zetwerk Manufacturing Ltd.")
+    assert same_company(short_name, nse_name, open_a=D15, open_b=D15, market_a="IN_MAIN", market_b="IN_MAIN")
+    assert same_company(alias_name, nse_name, open_a=D15, open_b=D15)

@@ -7,11 +7,12 @@ import typer
 
 from ipo_radar.cli.commands import alerts as alerts_cmd
 from ipo_radar.cli.commands import market, ops
+from ipo_radar.cli.commands import research as research_cmd
 from ipo_radar.cli.ui import Ui
 
 app = typer.Typer(
     name="ipo",
-    help="IPO radar: live subscription, GMP, model estimates and phone alerts. Estimates, not advice.",
+    help="IPO radar: live subscription, model estimates and phone alerts. Estimates, not advice.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -29,10 +30,12 @@ def main(
 app.command("fetch")(market.fetch)
 app.command("live")(market.live)
 app.command("show")(market.show)
+app.command("timeline")(market.timeline)
 app.command("history")(market.history)
+app.command("model")(ops.model_status_cmd)
 app.command("train")(ops.train)
 app.command("eval")(ops.evaluate)
-app.command("research")(ops.research)
 app.command("doctor")(ops.doctor)
+app.add_typer(research_cmd.research_app, name="research")
 app.add_typer(alerts_cmd.alerts_app, name="alerts")
 app.add_typer(ops.data_app, name="data")

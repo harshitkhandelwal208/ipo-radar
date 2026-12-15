@@ -1,6 +1,6 @@
 [project]
 name = "ipo-radar"
-version = "0.1.0"
+version = "0.2.0rc2"
 license = {text = "MIT"}
 description = "Live IPO tracker, multi-market listing-gain model and mobile alerts"
 requires-python = ">=3.12"
@@ -11,6 +11,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 dev = ["pytest>=8", "optuna>=3.6", "shap>=0.45", "huggingface_hub>=0.23"]
+research = ["catboost>=1.2", "xgboost>=2.1"]
 [project.scripts]
 ipo = "ipo_radar.cli.app:app"
 [build-system]

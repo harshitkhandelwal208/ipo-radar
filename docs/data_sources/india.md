@@ -1,5 +1,8 @@
 # India IPO data: sources, rules and coverage
 
+> [!NOTE]
+> **Task 03 GMP retirement:** Active builds (`src/ipo_radar/data/india.py`, `india_sources.py`) no longer download, validate, or ingest HuggingFace or Kaggle GMP files/columns. Provenance below documents historical source contents cleanly.
+
 Built by `src/ipo_radar/data/india.py` (+ `india_sources.py` for the Kaggle loaders). Output:
 `data/processed/india.parquet`, columns exactly `schema.ALL_COLS`. Run `python -m ipo_radar.data.india`.
 Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` and `tests/fixtures/india/kaggle/`).
@@ -8,7 +11,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 
 - **HuggingFace `sohomghosh/Indian_IPO_datasets`**: CC BY-NC-SA 4.0 (dataset README front matter). Personal,
   non-commercial use only. The output parquet is derived from it and carries the same restriction.
-  Its IPO sheets come from chittorgarh.com and its GMP files from investorgain.com.
+  Its IPO sheets come from chittorgarh.com (legacy GMP files from investorgain.com are retired and ignored).
 - **Kaggle sources used** (licence as shown in the catalog, `docs/data_sources/kaggle.md`):
   - `rohandeogaonkar/india-mainboard-ipos-20yr`: "other" (research and education; upstream terms apply). Chittorgarh-derived.
   - `karanammithul/ipo-data-india-2010-2025`: CC0-1.0.
@@ -16,7 +19,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
   - `warcoder/ipo-mainboard-and-sme-basic-details-india`: "other" (personal use only).
   - `thabresh/ipo-performance`: DbCL-1.0.
   - `balabaskar/indian-ipo-dataset-2010-2021`: CC0-1.0.
-  - `nikhilraj7700/ipo-watch-debuts-gmps-trajectories`: MIT (GMP source is ipowatch, per its README).
+  - `nikhilraj7700/ipo-watch-debuts-gmps-trajectories`: MIT (only total subscription, issue size, date, and issue price are used; GMP column ignored).
   - `rimarusama/ipo-pastissue-india-nse`: MIT.
   Personal analysis only. Do not redistribute the derived parquet.
 
@@ -26,7 +29,7 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 |---|---|---|
 | HF | `ipo_mainline_final_data_v18.xlsx` (sheet data_ordered) | IN_MAIN anchor rows, NSE listing prices, subscriptions (final total), HF-only fields |
 | HF | `SME_data_final_v11.xlsx` (sheet data_ordered) | IN_SME anchor rows, overall listing prices, last-day subscriptions |
-| HF | `GMP_data/GMP_Mainline_2019_2024YTD_Investorgrain_CLEAN.xlsx`, `GMP_data/GMP_SME_2019_2024YTD_Investorgrain_CLEAN_v2.xlsx` | gmp_last (linked to HF rows) |
+| HF | `GMP_data/GMP_Mainline_*.xlsx`, `GMP_data/GMP_SME_*.xlsx` | Retired in Task 03 (not downloaded or loaded) |
 | Kaggle rohan | `cg_issue.csv`, `cg_subs.csv`, `cg_listing.csv` (joined on cg_ipo_id) | Chittorgarh mainboard: issue amount, fresh capital, exchange, dates, categories (QIB, NII, sNII, bNII, retail, employee, shareholder, total), listing open/close |
 | Kaggle rohan | `finalipodata.csv` | lot size, offer price (linked by name and date, as source `rohan_main`) |
 | Kaggle karan | `Initial Public Offering (Updated).xlsx` | QIB, HNI (= NII), RII (= retail), total, issue size, offer price, listing date |
@@ -35,13 +38,12 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 | Kaggle warcoder | `IPO details 2007-2024(FEB).csv` | exchange, lot size, issue price and size. Market from the exchange label ("BSE SME" / "NSE SME" = IN_SME, else IN_MAIN). Only rows with a listing date can link |
 | Kaggle thabresh | `ipo.csv` (two header lines, positional) | QIB, HNI, RII, total, issue price, listing open and close |
 | Kaggle balabaskar | `ipo_2010_2021.csv` | QIB, HNI, RII, total, issue price, listing open and close |
-| Kaggle nikhil | `Mainline IPO GMP Performance.csv` | GMP (only if it validates against HF, see below), total subscription, issue price |
+| Kaggle nikhil | `Mainline IPO GMP Performance.csv` | total subscription, issue price (GMP column ignored as of Task 03) |
 | Kaggle rimarusama | `IPO-PastIssue-05-May-2025.csv` | market (EQ = IN_MAIN, SME = IN_SME), dates, issue price |
 
 ## Not used, and why
 
-- `chetanjadhav2324` GMP: rejected in the catalog (non-null for all rows, zeros, undocumented). Not loaded.
-- `rohandeogaonkar` GMP (`cg_gmp.csv`, GMP column): not used, per the instruction that GMP comes from HF and nikhilraj7700 only.
+- All HF (`GMP_data/*`) and Kaggle (`nikhilraj7700` GMP column, `chetanjadhav2324`, `rohandeogaonkar` `cg_gmp.csv`) GMP inputs: retired end-to-end in Task 03.
 - `rohandeogaonkar` `ipo_outcomes.csv` and the 6/12/24-month returns: future information, never a feature.
 - `karanammithul` and `amansingh2116` "List Price" (and karan "Listing Gain", which equals List Price / Offer - 1 exactly): not used.
   Tested against the listing-day fields, the agreement is: karan List Price vs HF NSE open 57% (262 pairs),
@@ -70,18 +72,27 @@ Tests: `tests/test_data_india.py` (offline; fixtures in `tests/fixtures/india/` 
 
 ## Resolving fields
 
-- Values from all records of an IPO are compared pairwise.
-  Subscriptions: 1% relative. Issue price, issue amount, listing prices and GMP: 0.5% relative.
+- **Exchange selection (Task 04):** For listing-day prices (`px_open`, `px_high`, `px_low`, `px_close`), primary
+  exchange priority is `NSE > BSE > MCX-SX`. When an IPO is dual-listed (`BSE,NSE`), explicit `NSE`-tagged quotes are
+  preferred and explicit `BSE`-only quotes are excluded before pairwise comparison (`BSE` is primary only for
+  BSE-exclusive issues). Unknown/disputed venues with conflicting quotes are quarantined.
+- Values from all compatible records of an IPO are compared pairwise.
+  Subscriptions: 1% relative. Issue price, issue amount and listing prices: 0.5% relative.
   Fresh-issue share: 0.5 percentage points. Dates, lot size, exchange and market: must be equal.
 - All pairs agree: the value of the highest-priority source is used (HF, rohan, rohan_main, aman, aman_sme,
   karan, warcoder, thabresh, balabaskar, rimarusama, nikhil).
-- Any pair disagrees: the cell is NaN and the disagreement is counted. Nothing is picked silently.
-- One source only: the value is kept and counted as single-source.
+- Any compatible pair disagrees (or unlabelled venue conflicts with primary exchange): the primary cell is `NaN`, the
+  conflict is counted and quarantined in `india_label_quarantine.parquet` (`label_quarantine.parquet`), and it stays out
+  of primary training (sensitivity checked separately in `docs/LABEL_AUDIT.md`).
+- One source only: the value is kept (unless an uncorroborated single-source `0.0%` opening return fails flat-listing
+  verification) and counted as single-source.
 - HF-only fields (price band, offer-for-sale share, day-wise subscriptions, PAT margin, loss flag) come from HF.
-- Targets: listing open, high, low and close gains are computed from the resolved listing prices and the
-  resolved issue price. A listing-day bar whose open or close lies outside its high-low range has its high and
-  low gains blanked. A gain below -100% is impossible and blanked. Gains outside -90% to +500% are kept and
-  counted (close: 58 cases).
+- Targets: listing open, high, low and close gains are reconstructed as `100 * (listing_px / final_offer_price - 1)`.
+  Verified flat listings (`listing_open == final_offer_price > 0` confirmed by multi-source agreement or primary-exchange
+  intraday OHLC movement) are retained as `0.0%`; unverified placeholder zeros, invalid denominators, missing prices,
+  duplicates, and unresolved conflicts are separated. A listing-day bar whose open or close lies outside its high-low
+  range has its high and low gains blanked. A gain below -100% is impossible and blanked. Gains outside -90% to +500%
+  are kept and counted. (See [../LABEL_AUDIT.md](../LABEL_AUDIT.md).)
 
 ### Disagreement counts (overlap = IPOs with two or more values for the field)
 

@@ -19,16 +19,46 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
 
 from ipo_radar.errors import SourceError
 from ipo_radar.live import _http
-from ipo_radar.live._util import issue_day_index, parse_date, parse_number, parse_price_band
+from ipo_radar.live._util import issue_day_index, normalize_exchange, parse_date, parse_number, parse_price_band
 from ipo_radar.live.keys import company_key
+from ipo_radar.redact import redact_diagnostic
 from ipo_radar.schema import LiveIPO, Sourced
+
+_tls = threading.local()
+
+
+def _reset_stats() -> dict[str, object]:
+    stats: dict[str, object] = {"parser_failures": 0, "skipped_pages": 0, "row_count": 0, "errors": []}
+    _tls.stats = stats
+    return stats
+
+
+def _record_failure(reason: str, *, parser: bool = False) -> None:
+    stats = getattr(_tls, "stats", None)
+    if isinstance(stats, dict):
+        stats["skipped_pages"] = int(stats.get("skipped_pages", 0)) + 1
+        if parser:
+            stats["parser_failures"] = int(stats.get("parser_failures", 0)) + 1
+        errors = stats.get("errors")
+        if isinstance(errors, list) and len(errors) < 10:
+            errors.append(redact_diagnostic(reason))
+
+
+def last_fetch_stats() -> dict[str, object]:
+    """Return telemetry from the latest chittorgarh.fetch() call on this thread."""
+    stats = getattr(_tls, "stats", None)
+    if not isinstance(stats, dict):
+        return {"parser_failures": 0, "skipped_pages": 0, "row_count": 0, "errors": []}
+    return dict(stats)
 
 SOURCE = "chittorgarh"
 BASE = "https://www.chittorgarh.com"
@@ -47,7 +77,7 @@ _SNAPSHOT_FIELDS = {  # snapshot field -> schema key
     "rii": "sub_retail", "emp": "sub_employee", "total": "sub_total",
 }
 _log = logging.getLogger(__name__)
-IST = timezone(timedelta(hours=5, minutes=30))  # the site's snapshot times are Indian local time, no zone given
+IST = ZoneInfo("Asia/Kolkata")  # the site's snapshot times are Indian local time, no zone given
 END_OF_DAY = time(17, 0)
 
 
@@ -166,7 +196,10 @@ def _apply_snapshots(ipo: LiveIPO, rows: list[dict]) -> None:
     sampled = latest_stamp.replace(tzinfo=IST)
     for key, value in latest.items():
         if value is not None:
-            ipo.sub[key] = Sourced(value, SOURCE, sampled, note=f"snapshot {latest_stamp:%b %d %H:%M}")
+            ipo.sub[key] = Sourced(
+                value, SOURCE, sampled, note=f"snapshot {latest_stamp:%b %d %H:%M}",
+                source_timestamp=sampled, unit="x",
+            )
     if ipo.open_date is None:
         return
     for stamp, values in parsed:  # later end-of-day snapshots overwrite earlier ones on the same day
@@ -198,8 +231,10 @@ def parse_detail(html: str) -> LiveIPO:
     total_shares = parse_number(rows.get("Total Issue Size"))
     ofs_shares = parse_number(rows.get("Offer for Sale"))
     crore = _CRORE.search(rows.get("Total Issue Size", ""))
+    listing_at = rows.get("Listing At", "")
     ipo = LiveIPO(
-        ipo_id=company_key(name), market=_market(rows.get("Listing At", "")), company=name,
+        ipo_id=company_key(name), market=_market(listing_at), company=name,
+        exchange=normalize_exchange(listing_at),
         open_date=window[0], close_date=window[1], listing_date=listing,
         price_low=low, price_high=high, issue_price=issue_price,
         lot_size=int(lot) if lot else None,
@@ -237,6 +272,7 @@ def _discover(client: httpx.Client) -> list[str]:
 
 def fetch(client: httpx.Client | None = None) -> list[LiveIPO]:
     """Every IPO page reachable from the list pages. Failed pages are logged and skipped."""
+    stats = _reset_stats()
     owns = client is None
     client = client or _http.make_client()
     try:
@@ -251,10 +287,18 @@ def fetch(client: httpx.Client | None = None) -> list[LiveIPO]:
                 _http.save_raw(SOURCE, path.strip("/").replace("/", "_") + ".html", body)
             except SourceError as exc:
                 _log.warning("chittorgarh page skipped: %s", exc)
-                errors.append(str(exc))
+                msg = str(exc)
+                errors.append(msg)
+                is_parser = any(k in msg for k in ("layout", "no company heading", "unreadable", "non-numeric"))
+                _record_failure(msg, parser=is_parser)
         if not out:
             raise SourceError(f"chittorgarh: all {len(paths)} IPO pages failed; first: {errors[0]}")
+        stats["row_count"] = len(out)
         return out
+    except SourceError as exc:
+        if "no IPO links" in str(exc):
+            _record_failure(str(exc), parser=True)
+        raise
     finally:
         if owns:
             client.close()
